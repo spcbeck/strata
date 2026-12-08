@@ -1,0 +1,20 @@
+name: strata
+version: 0.1.0
+authors:
+  - Sean Beck <spbeck@gmail.com>
+
+description: |
+  Crystal 2D sprite, UI art, and MaxRects texture atlas pipeline library and CLI with Godot 4 AtlasTexture/SpriteFrames support.
+
+targets:
+  strata:
+    main: src/cli.cr
+
+crystal: ">= 1.14.0"
+
+license: MIT
+
+dependencies:
+  luster:
+    github: spcbeck/luster
+    version: ~> 0.4.0
