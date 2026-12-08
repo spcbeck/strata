@@ -1,6 +1,6 @@
 # strata
 
-Crystal 2D sprite, UI art, and MaxRects texture atlas pipeline library and CLI powered by [`luster`](https://github.com/spcbeck/luster), with **Godot 4** `AtlasTexture`, `SpriteFrames`, and 2D `.import` auditing.
+Crystal 2D sprite, UI art, spritesheet slicing, and MaxRects texture atlas pipeline library and CLI powered by [`luster`](https://github.com/spcbeck/luster), with first-class **Godot 4** and [`geode`](https://github.com/spcbeck/geode) support.
 
 ## Build & Test
 
@@ -8,20 +8,92 @@ Crystal 2D sprite, UI art, and MaxRects texture atlas pipeline library and CLI p
 shards install
 shards build --release -Dexecution_context
 crystal spec
+crystal spec -Dexecution_context
+```
+
+For local co-development alongside `luster`:
+
+```sh
+cp shard.override.yml.example shard.override.yml
+SHARDS_OVERRIDE=shard.override.yml shards install
 ```
 
 ## CLI Commands
 
+| Command | Purpose |
+| :--- | :--- |
+| `strata inspect` | Analyze sprite dimensions, transparency, trim bounds, and wasted margin |
+| `strata cook` | Process single sprites or directory trees (trim, scale, resize, bleed, POT pad/stretch, margin, premultiply alpha) |
+| `strata pack` | Pack sprites into compact multi-page MaxRects atlases with deduplication, JSON manifest, debug overlays, and Godot 4 `.tres` |
+| `strata slice` | Slice uniform grid or strip spritesheets into individual frame images |
+| `strata check` | Audit 2D sprite budgets, atlas manifest integrity/fill ratios, and Godot 4 2D `.import` sidecars |
+
+Exit codes: `0` on success, `1` on validation/argument/IO error, `2` on check failure.
+
 ```sh
 # Inspect 2D sprite dimensions, transparency, and trim waste
-strata inspect ui/portraits/captain.png --json
+strata inspect ui/portraits/captain.png --alpha-threshold 0.02 --json
 
-# Cook 2D sprite/UI texture (trim, resize, alpha-bleed, PNG/WebP)
-strata cook raw/icon.png -o cooked/icon.png --max-size 512 --bleed --format png
+# Cook single sprite or directory tree (aspect-preserving POT pad + margin + bleed)
+strata cook raw/icon.png -o cooked/icon.png --scale 0.5 --pot --pot-mode pad --margin 2 --bleed --format png
+strata cook raw/ui -o cooked/ui --trim --bleed --jobs 8
 
-# Pack sprite directory into MaxRects atlas + Godot 4 AtlasTexture / SpriteFrames .tres
-strata pack raw/sprites -o cooked/ui_atlas --res-root ./game --trim --bleed --extrude 2 --godot-atlas --godot-frames
+# Slice a grid spritesheet into frames (skipping empty cells)
+strata slice raw/hero_sheet.png -o raw/hero --tile-width 64 --tile-height 64 --margin 1 --spacing 2
 
-# Audit 2D sprite budgets & Godot 4 2D .import sidecars
-strata check assets/textures/portraits --max-size 1024 --require-lossless --target godot4
+# Pack sprites into compact MaxRects atlas + Godot 4 AtlasTexture / SpriteFrames / StyleBoxTexture .tres
+strata pack raw/sprites -o cooked/ui_atlas --res-root ./game \
+  --trim --bleed --extrude 2 --pot --clean-stale \
+  --godot-atlas --godot-frames --godot-filter-clip --anim-config anims.json --nine-slice-config panels.json
+
+# Pack each top-level subfolder into its own atlas, or slice & pack a spritesheet directly
+strata pack raw/art_packs -o cooked/atlases --group-by-dir --pot
+strata pack raw/hero_sheet.png -o cooked/hero --columns 4 --rows 1 --res-root ./game --godot-frames
+
+# Audit 2D sprite budgets, atlas manifests, and Godot 4 .import sidecars
+strata check assets/textures/portraits --max-size 1024 --forbid-unused-alpha --require-lossless --target godot4
+strata check cooked/ui_atlas/atlas.json --max-pages 2 --min-fill-ratio 0.5 --target godot4
 ```
+
+## Library Usage
+
+```crystal
+require "strata"
+
+# Cook a single sprite with aspect-preserving POT padding
+opts = Strata::CookOptions.new(
+  trim: true,
+  bleed: true,
+  pot: true,
+  pot_mode: Strata::Transforms::Resize::PotMode::Pad,
+  margin: 2
+)
+cook_result = Strata::Cooker.cook_file("raw/badge.png", "cooked/badge.png", opts)
+
+# Pack an atlas directory with deduplication and stale output cleanup
+pack_opts = Strata::Atlas::PackOptions.new(
+  output_dir: "game/assets/atlases",
+  name: "ui",
+  pot: true,
+  clean_stale: true,
+  emit_godot_atlas: true,
+  emit_godot_sprite_frames: true,
+  res_root: "game"
+)
+pack_result = Strata::Atlas::Packer.pack_directory("raw/ui", pack_opts)
+puts "Fill ratio: #{pack_result.manifest.fill_ratio}, deduplicated: #{pack_result.manifest.deduplicated_count}"
+```
+
+## Atlas Manifest JSON (`<name>.json`)
+
+`strata pack` emits `<name>.json` containing:
+- `name`: Atlas base name.
+- `deduplicated_count`: Number of sprites aliased to identical trimmed pixel buffers.
+- `fill_ratio`: Aggregate `used_pixels / total_page_area` across all pages.
+- `files`: Sorted relative paths of all artifacts emitted for this atlas (pages, `.tres`, debug overlays, manifest).
+- `pages[]`: `{index, path, width, height, sprite_count, used_pixels, fill_ratio}`.
+- `sprites[]`: `{name, page, region: {x, y, w, h}, orig_w, orig_h, margin_left, margin_top, margin_w, margin_h, trimmed, rotated, alias_of}`.
+
+## Geode Integration
+
+`strata` powers the `strata.sprite` and `strata.atlas` built-in providers and `Strata::Godot::ImportAuditor` in [`geode`](https://github.com/spcbeck/geode).

@@ -81,6 +81,7 @@ module Strata
     getter? has_alpha_channel : Bool
     getter? uses_transparency : Bool
     getter transparent_pixels : Int64
+    getter semitransparent_pixels : Int64 = 0_i64
     getter total_pixels : Int64
     getter transparent_ratio : Float64
     getter trim_bounds : TrimBounds
@@ -98,6 +99,7 @@ module Strata
       @transparent_ratio : Float64,
       @trim_bounds : TrimBounds,
       @wasted_margin_ratio : Float64,
+      @semitransparent_pixels : Int64 = 0_i64,
     )
     end
   end
@@ -116,6 +118,8 @@ module Strata
     getter margin_w : Int32
     getter margin_h : Int32
     getter? trimmed : Bool
+    getter? rotated : Bool = false
+    getter alias_of : String? = nil
 
     def initialize(
       @name : String,
@@ -126,9 +130,13 @@ module Strata
       @margin_left : Int32 = 0,
       @margin_top : Int32 = 0,
       @trimmed : Bool = false,
+      @rotated : Bool = false,
+      @alias_of : String? = nil,
     )
-      @margin_w = Math.max(0, @orig_w - @region.w)
-      @margin_h = Math.max(0, @orig_h - @region.h)
+      placed_w = @rotated ? @region.h : @region.w
+      placed_h = @rotated ? @region.w : @region.h
+      @margin_w = Math.max(0, @orig_w - placed_w)
+      @margin_h = Math.max(0, @orig_h - placed_h)
     end
   end
 end

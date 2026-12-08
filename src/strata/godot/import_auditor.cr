@@ -1,45 +1,23 @@
+require "luster"
+
 module Strata
   module Godot
     # Audits existing Godot 4 `*.import` sidecars for 2D sprites and UI textures.
     module ImportAuditor
-      struct ParsedImport
-        getter sections : Hash(String, Hash(String, String))
-
-        def initialize(@sections : Hash(String, Hash(String, String)))
-        end
-
-        def param(key : String) : String?
-          @sections["params"]?.try(&.[key]?)
-        end
-      end
+      alias ParsedImport = Luster::Godot::ImportAuditor::ParsedImport
 
       def self.parse(content : String) : ParsedImport
-        sections = Hash(String, Hash(String, String)).new { |hash, key| hash[key] = {} of String => String }
-        current = ""
-
-        content.each_line do |raw_line|
-          line = raw_line.strip
-          next if line.empty? || line.starts_with?(';') || line.starts_with?('#')
-
-          if line.starts_with?('[') && line.ends_with?(']')
-            current = line[1...-1].strip
-            next
-          end
-
-          if eq_idx = line.index('=')
-            key = line[0...eq_idx].strip
-            val = line[(eq_idx + 1)..].strip
-            sections[current][key] = val
-          end
-        end
-
-        ParsedImport.new(sections)
+        Luster::Godot::ImportAuditor.parse(content)
       end
 
       def self.audit(
         image_path : String,
         uses_transparency : Bool,
         require_lossless : Bool = false,
+        width : Int32? = nil,
+        height : Int32? = nil,
+        is_atlas : Bool = false,
+        expect_premultiplied : Bool? = nil,
       ) : Array(Checker::Issue)
         issues = [] of Checker::Issue
         import_path = "#{image_path}.import"
@@ -51,7 +29,7 @@ module Strata
           issues << Checker::Issue.new(
             path: import_path,
             rule: "godot4.2d_mipmaps_enabled",
-            severity: "warning",
+            severity: Severity::Warning,
             message: "2D UI/sprite texture has mipmaps/generate=true in .import"
           )
         end
@@ -60,7 +38,7 @@ module Strata
           issues << Checker::Issue.new(
             path: import_path,
             rule: "godot4.2d_alpha_border_disabled",
-            severity: "warning",
+            severity: Severity::Warning,
             message: "Transparent 2D sprite has process/fix_alpha_border=false in .import"
           )
         end
@@ -71,9 +49,66 @@ module Strata
             issues << Checker::Issue.new(
               path: import_path,
               rule: "godot4.2d_lossy_compression",
-              severity: "warning",
+              severity: Severity::Warning,
               message: "2D UI/sprite texture uses compress/mode=#{comp} instead of Lossless (0)"
             )
+          end
+        end
+
+        if nm = parsed.param("compress/normal_map")
+          if nm != "0"
+            issues << Checker::Issue.new(
+              path: import_path,
+              rule: "godot4.2d_normal_map_enabled",
+              severity: Severity::Error,
+              message: "2D UI/sprite texture has compress/normal_map=#{nm} in .import (expected 0)"
+            )
+          end
+        end
+
+        if d3d = parsed.param("detect_3d/compress_to")
+          if d3d != "0"
+            issues << Checker::Issue.new(
+              path: import_path,
+              rule: "godot4.2d_detect_3d_enabled",
+              severity: Severity::Warning,
+              message: "2D UI/sprite texture has detect_3d/compress_to=#{d3d} in .import (expected 0)"
+            )
+          end
+        end
+
+        if (w = width) && (h = height)
+          if limit = parsed.param("process/size_limit").try(&.to_i?)
+            if limit > 0 && (w > limit || h > limit)
+              sev = is_atlas ? Severity::Error : Severity::Warning
+              msg = if is_atlas
+                      "Atlas page #{w}x#{h} exceeds process/size_limit=#{limit} in .import, which silently downscales the page and breaks AtlasTexture coordinates"
+                    else
+                      "2D texture #{w}x#{h} exceeds process/size_limit=#{limit} in .import"
+                    end
+              issues << Checker::Issue.new(
+                path: import_path,
+                rule: "godot4.2d_size_limit_downscale",
+                severity: sev,
+                message: msg
+              )
+            end
+          end
+        end
+
+        unless expect_premultiplied.nil?
+          if raw = parsed.param("process/premult_alpha")
+            if raw == "true" || raw == "false"
+              actual = (raw == "true")
+              if actual != expect_premultiplied
+                issues << Checker::Issue.new(
+                  path: import_path,
+                  rule: "godot4.2d_premult_alpha_mismatch",
+                  severity: Severity::Warning,
+                  message: "2D texture has process/premult_alpha=#{raw} in .import (expected #{expect_premultiplied})"
+                )
+              end
+            end
           end
         end
 

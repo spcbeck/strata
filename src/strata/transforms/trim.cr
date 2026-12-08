@@ -79,6 +79,7 @@ module Strata
         max_x = -1
         max_y = -1
         transparent_pixels = 0_i64
+        semitransparent_pixels = 0_i64
         uses_transparency = false
 
         y = 0
@@ -87,6 +88,9 @@ module Strata
           while x < w
             alpha = pix[(y * w + x) * 4 + 3]
             uses_transparency = true if alpha < (254.5_f32 / 255.0_f32)
+            if alpha > (0.5_f32 / 255.0_f32) && alpha < (254.5_f32 / 255.0_f32)
+              semitransparent_pixels += 1
+            end
             if alpha <= alpha_threshold
               transparent_pixels += 1
             else
@@ -127,7 +131,8 @@ module Strata
           total_pixels: total_pixels,
           transparent_ratio: transparent_ratio,
           trim_bounds: trim_bounds,
-          wasted_margin_ratio: wasted_margin_ratio
+          wasted_margin_ratio: wasted_margin_ratio,
+          semitransparent_pixels: semitransparent_pixels
         )
       end
     end

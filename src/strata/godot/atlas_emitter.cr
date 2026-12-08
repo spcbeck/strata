@@ -1,13 +1,57 @@
+require "json"
 require "luster"
 require "../geometry"
 
 module Strata
   module Godot
-    # Emits Godot 4 `AtlasTexture` and `SpriteFrames` `.tres` resource files.
+    # Emits Godot 4 `AtlasTexture`, `SpriteFrames`, and `StyleBoxTexture` `.tres` resource files.
     module AtlasEmitter
-      FRAME_SEQ_REGEX = /\A(.+?)[_-](\d+)\z/
+      FRAME_SEQ_REGEX     = /\A(.+?)[_-](\d+)\z/
+      NUMERIC_FRAME_REGEX = /\A(\d+)\z/
 
-      def self.emit_atlas_texture(atlas_res_path : String, entry : SpriteEntry) : String
+      struct AnimationConfig
+        include JSON::Serializable
+
+        property fps : Float64?
+        @[JSON::Field(key: "loop")]
+        property? loop : Bool
+        property frame_durations : Hash(Int32, Float64)?
+
+        def initialize(
+          @fps : Float64? = nil,
+          @loop : Bool = true,
+          @frame_durations : Hash(Int32, Float64)? = nil,
+        )
+        end
+      end
+
+      def self.load_animation_configs(path : String) : Hash(String, AnimationConfig)
+        raise ValidationError.new("Animation config file not found: #{path}") unless File.file?(path)
+        Hash(String, AnimationConfig).from_json(File.read(path))
+      rescue ex : JSON::ParseException | File::Error
+        raise ValidationError.new("Failed to parse animation config '#{path}': #{ex.message}")
+      end
+
+      struct NineSliceConfig
+        include JSON::Serializable
+
+        property left : Int32
+        property top : Int32
+        property right : Int32
+        property bottom : Int32
+
+        def initialize(@left : Int32 = 0, @top : Int32 = 0, @right : Int32 = 0, @bottom : Int32 = 0)
+        end
+      end
+
+      def self.load_nine_slice_configs(path : String) : Hash(String, NineSliceConfig)
+        raise ValidationError.new("Nine-slice config file not found: #{path}") unless File.file?(path)
+        Hash(String, NineSliceConfig).from_json(File.read(path))
+      rescue ex : JSON::ParseException | File::Error
+        raise ValidationError.new("Failed to parse nine-slice config '#{path}': #{ex.message}")
+      end
+
+      def self.emit_atlas_texture(atlas_res_path : String, entry : SpriteEntry, filter_clip : Bool = false) : String
         String.build do |io|
           io << "[gd_resource type=\"AtlasTexture\" load_steps=2 format=3]\n\n"
           io << "[ext_resource type=\"Texture2D\" path=\"" << atlas_res_path << "\" id=\"1_atlas\"]\n\n"
@@ -17,19 +61,48 @@ module Strata
           if entry.trimmed?
             io << "margin = Rect2(" << entry.margin_left << ", " << entry.margin_top << ", " << entry.margin_w << ", " << entry.margin_h << ")\n"
           end
+          io << "filter_clip = true\n" if filter_clip
         end
       end
 
-      def self.detect_animations(entries : Array(SpriteEntry)) : Hash(String, Array(SpriteEntry))
-        grouped = Hash(String, Array({Int32, SpriteEntry})).new { |hash, key| hash[key] = [] of {Int32, SpriteEntry} }
+      def self.emit_style_box_texture(
+        texture_res_path : String,
+        margin_left : Int32 = 0,
+        margin_top : Int32 = 0,
+        margin_right : Int32 = 0,
+        margin_bottom : Int32 = 0,
+        region : Rect? = nil,
+      ) : String
+        String.build do |io|
+          io << "[gd_resource type=\"StyleBoxTexture\" load_steps=2 format=3]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << texture_res_path << "\" id=\"1_tex\"]\n\n"
+          io << "[resource]\n"
+          io << "texture = ExtResource(\"1_tex\")\n"
+          io << "texture_margin_left = " << margin_left.to_f64 << "\n"
+          io << "texture_margin_top = " << margin_top.to_f64 << "\n"
+          io << "texture_margin_right = " << margin_right.to_f64 << "\n"
+          io << "texture_margin_bottom = " << margin_bottom.to_f64 << "\n"
+          if reg = region
+            io << "region_rect = Rect2(" << reg.x << ", " << reg.y << ", " << reg.w << ", " << reg.h << ")\n"
+          end
+        end
+      end
+
+      def self.detect_animations(entries : Array(SpriteEntry), namespace_dirs : Bool = true) : Hash(String, Array(SpriteEntry))
+        grouped = Hash(String, Array({Int64, SpriteEntry})).new { |hash, key| hash[key] = [] of {Int64, SpriteEntry} }
         ungrouped = [] of SpriteEntry
 
         entries.each do |entry|
-          base = File.basename(entry.name)
-          if m = FRAME_SEQ_REGEX.match(base)
-            anim_name = m[1]
-            frame_num = m[2].to_i
+          norm_name = entry.name.tr("\\", "/")
+          dir = File.dirname(norm_name)
+          base = File.basename(norm_name)
+          has_dir = namespace_dirs && dir != "." && !dir.empty?
+
+          if (m = FRAME_SEQ_REGEX.match(base)) && (frame_num = m[2].to_i64?)
+            anim_name = has_dir ? "#{dir}/#{m[1]}" : m[1]
             grouped[anim_name] << {frame_num, entry}
+          elsif has_dir && (nm = NUMERIC_FRAME_REGEX.match(base)) && (frame_num = nm[1].to_i64?)
+            grouped[dir] << {frame_num, entry}
           else
             ungrouped << entry
           end
@@ -60,7 +133,11 @@ module Strata
         page_res_paths : Hash(Int32, String),
         animations : Hash(String, Array(SpriteEntry)),
         fps : Float64 = 12.0,
+        filter_clip : Bool = false,
+        animation_configs : Hash(String, AnimationConfig)? = nil,
       ) : String
+        raise ValidationError.new("SpriteFrames requires at least one animation") if animations.empty?
+
         used_pages = animations.values.flatten.map(&.page).uniq!.sort!
         total_frames = animations.values.sum(&.size)
         load_steps = 1 + used_pages.size + total_frames
@@ -69,7 +146,7 @@ module Strata
           io << "[gd_resource type=\"SpriteFrames\" load_steps=" << load_steps << " format=3]\n\n"
 
           used_pages.each do |page_idx|
-            res_p = page_res_paths[page_idx]
+            res_p = escape_godot_string(page_res_paths[page_idx])
             io << "[ext_resource type=\"Texture2D\" path=\"" << res_p << "\" id=\"page_" << page_idx << "\"]\n"
           end
           io << "\n" unless used_pages.empty?
@@ -86,6 +163,7 @@ module Strata
               if entry.trimmed?
                 io << "margin = Rect2(" << entry.margin_left << ", " << entry.margin_top << ", " << entry.margin_w << ", " << entry.margin_h << ")\n"
               end
+              io << "filter_clip = true\n" if filter_clip
               io << "\n"
               frame_id += 1
             end
@@ -95,17 +173,23 @@ module Strata
           io << "animations = [{\n"
           anim_names = animations.keys.sort!
           anim_names.each_with_index do |anim_name, anim_idx|
+            cfg = animation_configs.try(&.[anim_name]?)
+            anim_fps = cfg.try(&.fps) || fps
+            anim_loop = cfg.nil? ? true : cfg.loop?
+            durations = cfg.try(&.frame_durations)
+
             io << "\"frames\": [\n"
             frames = animations[anim_name]
             frames.each_with_index do |_entry, f_idx|
               sub_id = frame_ids["#{anim_name}:#{f_idx}"]
+              dur = durations.try(&.[f_idx]?) || 1.0
               comma = f_idx + 1 < frames.size ? "," : ""
-              io << "{\n\"duration\": 1.0,\n\"texture\": SubResource(\"" << sub_id << "\")\n}" << comma << "\n"
+              io << "{\n\"duration\": " << dur << ",\n\"texture\": SubResource(\"" << sub_id << "\")\n}" << comma << "\n"
             end
             io << "],\n"
-            io << "\"loop\": true,\n"
-            io << "\"name\": &\"" << anim_name << "\",\n"
-            io << "\"speed\": " << fps << "\n"
+            io << "\"loop\": " << anim_loop << ",\n"
+            io << "\"name\": &\"" << escape_godot_string(anim_name) << "\",\n"
+            io << "\"speed\": " << anim_fps << "\n"
             if anim_idx + 1 < anim_names.size
               io << "}, {\n"
             else
@@ -113,6 +197,10 @@ module Strata
             end
           end
         end
+      end
+
+      private def self.escape_godot_string(value : String) : String
+        value.gsub('\\', "\\\\").gsub('"', "\\\"")
       end
     end
   end

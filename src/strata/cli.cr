@@ -22,12 +22,13 @@ module Strata
       when "inspect" then handle_inspect(rest, stdout)
       when "cook"    then handle_cook(rest, stdout)
       when "pack"    then handle_pack(rest, stdout)
+      when "slice"   then handle_slice(rest, stdout)
       when "check"   then handle_check(rest, stdout)
       else
         stderr.puts "Unknown command '#{cmd}'. Run 'strata --help' for usage."
         1
       end
-    rescue ex : Strata::Error | Luster::Error | OptionParser::Exception
+    rescue ex : Strata::Error | Luster::Error | OptionParser::Exception | ArgumentError
       stderr.puts "Error: #{ex.message}"
       1
     end
@@ -38,19 +39,22 @@ module Strata
 
         Commands:
           inspect   Analyze sprite dimensions, transparency, and trim margins
-          cook      Process 2D sprite/UI textures (trim, resize, bleed, POT, PNG/WebP)
+          cook      Process 2D sprite/UI textures (trim, resize, bleed, POT, margin, PNG/WebP)
           pack      Pack sprites into MaxRects atlas pages + JSON / Godot 4 .tres
+          slice     Slice grid/strip spritesheets into individual frame images
           check     Audit 2D sprite budgets and Godot 4 2D .import sidecars
         HELP
     end
 
     private def self.handle_inspect(args : Array(String), stdout : IO) : Int32
+      alpha_threshold = 0.0_f32
       json_output = false
       help_requested = false
       paths = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: strata inspect <file...> [--json]"
+        opts.banner = "Usage: strata inspect <file...> [--alpha-threshold VAL] [--json]"
+        opts.on("--alpha-threshold VAL", "Alpha trim threshold [0..1]") { |v| alpha_threshold = v.to_f32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| paths.concat(unknown) }
@@ -59,7 +63,7 @@ module Strata
       return 0 if help_requested
       raise ValidationError.new("strata inspect requires at least one file path") if paths.empty?
 
-      reports = paths.map { |path| Strata.analyze_file(path) }
+      reports = paths.map { |path| Strata.analyze_file(path, alpha_threshold: alpha_threshold) }
       if json_output
         stdout.puts(reports.size == 1 ? reports[0].to_pretty_json : reports.to_pretty_json)
       else
@@ -74,37 +78,56 @@ module Strata
     private def self.handle_cook(args : Array(String), stdout : IO) : Int32
       out_path : String? = nil
       opts_cfg = CookOptions.new
+      recursive = true
+      jobs = Parallel.default_jobs
       json_output = false
       help_requested = false
       inputs = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: strata cook <input> -o <output> [options]"
-        opts.on("-o PATH", "--output PATH", "Output file path") { |v| out_path = v }
-        opts.on("--format FMT", "Output format: png or webp") { |v| opts_cfg.format = Luster::Format.parse(v) }
+        opts.banner = "Usage: strata cook <input_file_or_dir> -o <output_file_or_dir> [options]"
+        opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
+        opts.on("--format FMT", "Output format: png, webp, jpg, or tga") { |v| opts_cfg.format = Strata.parse_output_format(v) }
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
         opts.on("--max-size PX", "Maximum width/height") { |v| opts_cfg.max_size = v.to_i32 }
         opts.on("--width PX", "Target width") { |v| opts_cfg.width = v.to_i32 }
         opts.on("--height PX", "Target height") { |v| opts_cfg.height = v.to_i32 }
-        opts.on("--filter NAME", "Filter: lanczos, bicubic, bilinear, box, nearest") { |v| opts_cfg.filter = v }
+        opts.on("--scale FACTOR", "Proportional scale factor (e.g. 0.5 or 2.0)") { |v| opts_cfg.scale = v.to_f64 }
+        opts.on("--filter NAME", "Filter: lanczos, bicubic, bilinear, box, nearest") { |v| opts_cfg.filter = Transforms::Resize::Filter.parse(v) }
         opts.on("--trim", "Trim transparent outer margins") { opts_cfg.trim = true }
+        opts.on("--alpha-threshold VAL", "Alpha threshold for trim/bleed [0..1]") { |v| opts_cfg.alpha_threshold = v.to_f32 }
         opts.on("--bleed", "Apply alpha-edge RGB bleed") { opts_cfg.bleed = true }
+        opts.on("--bleed-radius PX", "Alpha-bleed dilation radius in pixels (default: 4)") { |v| opts_cfg.bleed_radius = v.to_i32 }
         opts.on("--pot", "Snap dimensions up to power-of-two") { opts_cfg.pot = true }
+        opts.on("--pot-mode MODE", "POT mode: stretch, pad, or pad_top_left") { |v| opts_cfg.pot_mode = Transforms::Resize::PotMode.parse(v) }
+        opts.on("--margin PX", "Add transparent outer margin in pixels") { |v| opts_cfg.margin = v.to_i32 }
+        opts.on("--premultiply-alpha", "Premultiply RGB channels by alpha") { opts_cfg.premultiply_alpha = true }
+        opts.on("--flat", "Non-recursive directory scan when input is a directory") { recursive = false }
+        opts.on("-j N", "--jobs N", "Worker threads for directory cooking") { |v| jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| inputs.concat(unknown) }
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("strata cook requires exactly one input file") unless inputs.size == 1
+      raise ValidationError.new("strata cook requires exactly one input file or directory") unless inputs.size == 1
       dest = out_path
       raise ValidationError.new("strata cook requires -o / --output") unless dest
 
-      result = Cooker.cook_file(inputs[0], dest, opts_cfg)
-      if json_output
-        stdout.puts result.to_pretty_json
+      if File.directory?(inputs[0])
+        results = Cooker.cook_directory(inputs[0], dest, opts_cfg, recursive: recursive, jobs: jobs)
+        if json_output
+          stdout.puts results.to_pretty_json
+        else
+          stdout.puts "Cooked #{results.size} sprite(s) from #{inputs[0]} -> #{dest}"
+        end
       else
-        stdout.puts "Cooked #{result.input_path} -> #{result.output_path} (#{result.metrics.width}x#{result.metrics.height}, #{result.metrics.file_size} B)"
+        result = Cooker.cook_file(inputs[0], dest, opts_cfg)
+        if json_output
+          stdout.puts result.to_pretty_json
+        else
+          stdout.puts "Cooked #{result.input_path} -> #{result.output_path} (#{result.metrics.width}x#{result.metrics.height}, #{result.metrics.file_size} B)"
+        end
       end
       0
     end
@@ -112,13 +135,15 @@ module Strata
     private def self.handle_pack(args : Array(String), stdout : IO) : Int32
       out_dir : String? = nil
       opts_cfg = Atlas::PackOptions.new
+      slice_opts = Transforms::Slice::SliceOptions.new
       recursive = true
+      group_by_dir = false
       json_output = false
       help_requested = false
       sources = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: strata pack <source_dir> -o <output_dir> [options]"
+        opts.banner = "Usage: strata pack <source_dir_or_sheet> -o <output_dir> [options]"
         opts.on("-o PATH", "--output PATH", "Output directory") { |v| out_dir = v }
         opts.on("--name NAME", "Atlas base name (default: atlas)") { |v| opts_cfg.name = v }
         opts.on("--max-width PX", "Max page width (default: 2048)") { |v| opts_cfg.max_width = v.to_i32 }
@@ -127,13 +152,42 @@ module Strata
         opts.on("--extrude PX", "Edge pixel extrusion (default: 1)") { |v| opts_cfg.extrude = v.to_i32 }
         opts.on("--trim", "Trim transparent outer margins") { opts_cfg.trim = true }
         opts.on("--no-trim", "Disable trimming") { opts_cfg.trim = false }
+        opts.on("--alpha-threshold VAL", "Alpha threshold for trim/bleed [0..1]") do |v|
+          val = v.to_f32
+          opts_cfg.alpha_threshold = val
+          slice_opts.alpha_threshold = val
+        end
         opts.on("--bleed", "Apply alpha-edge RGB bleed") { opts_cfg.bleed = true }
+        opts.on("--no-bleed", "Disable alpha-edge RGB bleed") { opts_cfg.bleed = false }
+        opts.on("--bleed-radius PX", "Alpha-bleed dilation radius in pixels (default: 4)") { |v| opts_cfg.bleed_radius = v.to_i32 }
         opts.on("--pot", "Snap page dimensions up to power-of-two") { opts_cfg.pot = true }
-        opts.on("--format FMT", "Page image format (default: png)") { |v| opts_cfg.format = Luster::Format.parse(v) }
+        opts.on("--format FMT", "Page image format: png, webp, jpg, or tga (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
+        opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
         opts.on("--res-root PATH", "Godot 4 res:// root for .tres emission") { |v| opts_cfg.res_root = v }
         opts.on("--godot-atlas", "Emit per-sprite Godot 4 AtlasTexture .tres") { opts_cfg.emit_godot_atlas = true }
         opts.on("--godot-frames", "Emit Godot 4 SpriteFrames .tres") { opts_cfg.emit_godot_sprite_frames = true }
+        opts.on("--godot-filter-clip", "Set filter_clip = true on emitted Godot 4 AtlasTexture resources") { opts_cfg.godot_filter_clip = true }
+        opts.on("--anim-config PATH", "JSON animation config (per-animation fps, loop, frame_durations)") { |v| opts_cfg.animation_configs = Godot::AtlasEmitter.load_animation_configs(v) }
+        opts.on("--nine-slice-config PATH", "JSON 9-slice margin config for Godot StyleBoxTexture .tres") { |v| opts_cfg.nine_slice_configs = Godot::AtlasEmitter.load_nine_slice_configs(v) }
+        opts.on("--preserve-subdirs", "Mirror source subdirectories when emitting AtlasTexture .tres") { opts_cfg.preserve_subdirs = true }
+        opts.on("--group-by-dir", "Pack each top-level subdirectory into its own atlas") { group_by_dir = true }
+        opts.on("--tile-width PX", "Spritesheet cell width when packing a sheet file") { |v| slice_opts.tile_width = v.to_i32 }
+        opts.on("--tile-height PX", "Spritesheet cell height when packing a sheet file") { |v| slice_opts.tile_height = v.to_i32 }
+        opts.on("--columns N", "Spritesheet columns when packing a sheet file") { |v| slice_opts.columns = v.to_i32 }
+        opts.on("--rows N", "Spritesheet rows when packing a sheet file") { |v| slice_opts.rows = v.to_i32 }
+        opts.on("--sheet-margin PX", "Spritesheet outer margin in pixels") { |v| slice_opts.margin = v.to_i32 }
+        opts.on("--sheet-spacing PX", "Spritesheet cell spacing in pixels") { |v| slice_opts.spacing = v.to_i32 }
+        opts.on("--prefix NAME", "Frame prefix when packing a sheet file") { |v| slice_opts.prefix = v }
+        opts.on("--keep-empty", "Keep empty frames when packing a sheet file") { slice_opts.skip_empty = false }
+        opts.on("--heuristic NAME", "MaxRects heuristic: bssf, blsf, baf, or best (default: best)") { |v| opts_cfg.heuristic = Atlas::Heuristic.parse(v) }
+        opts.on("--no-compact", "Disable compact auto-sizing") { opts_cfg.compact = false }
+        opts.on("--no-deduplicate", "Disable duplicate sprite aliasing") { opts_cfg.deduplicate = false }
+        opts.on("--allow-rotation", "Allow 90-degree sprite rotation in atlas pages") { opts_cfg.allow_rotation = true }
+        opts.on("--clean-stale", "Remove orphaned files tracked in prior atlas manifest") { opts_cfg.clean_stale = true }
+        opts.on("--debug-overlay", "Write <name>_<page>_debug.png wireframes for regions & extrude") { opts_cfg.debug_overlay = true }
+        opts.on("-j N", "--jobs N", "Worker threads for parallel sprite prep") { |v| opts_cfg.jobs = v.to_i32 }
         opts.on("--fps FPS", "SpriteFrames FPS (default: 12)") { |v| opts_cfg.fps = v.to_f64 }
+        opts.on("--no-json", "Disable JSON manifest output") { opts_cfg.emit_json = false }
         opts.on("--flat", "Non-recursive source directory scan") { recursive = false }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
@@ -141,16 +195,77 @@ module Strata
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("strata pack requires exactly one source directory") unless sources.size == 1
+      raise ValidationError.new("strata pack requires exactly one source directory or spritesheet file") unless sources.size == 1
       dest = out_dir
       raise ValidationError.new("strata pack requires -o / --output") unless dest
       opts_cfg.output_dir = dest
 
-      result = Atlas::Packer.pack_directory(sources[0], opts_cfg, recursive: recursive)
-      if json_output
-        stdout.puts result.to_pretty_json
+      if File.file?(sources[0])
+        raise ValidationError.new("--group-by-dir requires a source directory, not a spritesheet file") if group_by_dir
+        result = Atlas::Packer.pack_sheet(sources[0], slice_opts, opts_cfg)
+        if json_output
+          stdout.puts result.to_pretty_json
+        else
+          stdout.puts "Packed #{result.manifest.sprites.size} frame(s) into #{result.page_paths.size} page(s) in #{opts_cfg.output_dir}"
+        end
+      elsif group_by_dir
+        results = Atlas::Packer.pack_grouped_directories(sources[0], opts_cfg)
+        if json_output
+          stdout.puts results.to_pretty_json
+        else
+          total_sprites = results.sum(&.manifest.sprites.size)
+          total_pages = results.sum(&.page_paths.size)
+          stdout.puts "Packed #{results.size} atlas group(s) (#{total_sprites} sprite(s), #{total_pages} page(s)) in #{opts_cfg.output_dir}"
+        end
       else
-        stdout.puts "Packed #{result.manifest.sprites.size} sprite(s) into #{result.page_paths.size} page(s) in #{opts_cfg.output_dir}"
+        result = Atlas::Packer.pack_directory(sources[0], opts_cfg, recursive: recursive)
+        if json_output
+          stdout.puts result.to_pretty_json
+        else
+          stdout.puts "Packed #{result.manifest.sprites.size} sprite(s) into #{result.page_paths.size} page(s) in #{opts_cfg.output_dir}"
+        end
+      end
+      0
+    end
+
+    private def self.handle_slice(args : Array(String), stdout : IO) : Int32
+      out_dir : String? = nil
+      slice_opts = Transforms::Slice::SliceOptions.new
+      format = Luster::Format::PNG
+      quality = 90
+      json_output = false
+      help_requested = false
+      inputs = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: strata slice <sheet> -o <output_dir> [options]"
+        opts.on("-o PATH", "--output PATH", "Output directory") { |v| out_dir = v }
+        opts.on("--tile-width PX", "Cell width in pixels") { |v| slice_opts.tile_width = v.to_i32 }
+        opts.on("--tile-height PX", "Cell height in pixels") { |v| slice_opts.tile_height = v.to_i32 }
+        opts.on("--columns N", "Number of columns") { |v| slice_opts.columns = v.to_i32 }
+        opts.on("--rows N", "Number of rows") { |v| slice_opts.rows = v.to_i32 }
+        opts.on("--margin PX", "Outer sheet margin in pixels (default: 0)") { |v| slice_opts.margin = v.to_i32 }
+        opts.on("--spacing PX", "Spacing between cells in pixels (default: 0)") { |v| slice_opts.spacing = v.to_i32 }
+        opts.on("--prefix NAME", "Frame filename prefix (default: input stem)") { |v| slice_opts.prefix = v }
+        opts.on("--keep-empty", "Keep completely transparent frames") { slice_opts.skip_empty = false }
+        opts.on("--alpha-threshold VAL", "Alpha threshold for empty-cell skip [0..1]") { |v| slice_opts.alpha_threshold = v.to_f32 }
+        opts.on("--format FMT", "Output format: png, webp, jpg, or tga (default: png)") { |v| format = Strata.parse_output_format(v) }
+        opts.on("--quality Q", "Encoder quality [1..100]") { |v| quality = v.to_i32 }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| inputs.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("strata slice requires exactly one input spritesheet") unless inputs.size == 1
+      dest = out_dir
+      raise ValidationError.new("strata slice requires -o / --output") unless dest
+
+      written = Transforms::Slice.slice_file(inputs[0], dest, slice_opts, format: format, quality: quality)
+      if json_output
+        stdout.puts({"input_path" => inputs[0], "output_dir" => File.expand_path(dest), "frames" => written}.to_pretty_json)
+      else
+        stdout.puts "Sliced #{written.size} frame(s) from #{inputs[0]} -> #{dest}"
       end
       0
     end
@@ -165,15 +280,26 @@ module Strata
         opts.banner = "Usage: strata check <paths...> [options]"
         opts.on("--max-width PX", "Maximum width") { |v| cfg.max_width = v.to_i32 }
         opts.on("--max-height PX", "Maximum height") { |v| cfg.max_height = v.to_i32 }
+        opts.on("--min-width PX", "Minimum width") { |v| cfg.min_width = v.to_i32 }
+        opts.on("--min-height PX", "Minimum height") { |v| cfg.min_height = v.to_i32 }
         opts.on("--max-size PX", "Maximum width or height") { |v| cfg.max_size = v.to_i32 }
         opts.on("--max-file-size BYTES", "Maximum disk size in bytes") { |v| cfg.max_file_size = v.to_i64 }
         opts.on("--max-ram BYTES", "Maximum uncompressed RGBA RAM in bytes") { |v| cfg.max_ram_bytes = v.to_i64 }
         opts.on("--require-pot", "Require power-of-two dimensions") { cfg.require_pot = true }
+        opts.on("--require-even", "Require even width and height") { cfg.require_even_dimensions = true }
+        opts.on("--max-transparent-ratio RATIO", "Maximum transparent pixel ratio [0..1]") { |v| cfg.max_transparent_ratio = v.to_f64 }
         opts.on("--max-wasted-margin RATIO", "Maximum wasted trim margin ratio [0..1]") { |v| cfg.max_wasted_margin_ratio = v.to_f64 }
         opts.on("--forbid-unused-alpha", "Warn if alpha channel is completely opaque") { cfg.forbid_unused_alpha = true }
+        opts.on("--forbid-fully-transparent", "Error if image is completely transparent") { cfg.forbid_fully_transparent = true }
+        opts.on("--forbid-semitransparent", "Warn if image has semitransparent (0 < a < 1) pixels") { cfg.forbid_semitransparent = true }
         opts.on("--require-lossless", "Warn if Godot .import uses lossy/VRAM compression") { cfg.require_lossless = true }
-        opts.on("--target NAME", "Target engine (e.g. godot4)") { |v| cfg.target = v }
+        opts.on("--max-pages N", "Maximum page count when checking an atlas manifest JSON") { |v| cfg.max_pages = v.to_i32 }
+        opts.on("--min-fill-ratio RATIO", "Minimum atlas page fill ratio [0..1]") { |v| cfg.min_fill_ratio = v.to_f64 }
+        opts.on("--is-atlas", "Treat audited images as atlas pages (escalates size_limit downscale to error)") { cfg.is_atlas = true }
+        opts.on("--expect-premultiplied", "Audit Godot .import process/premult_alpha=true") { cfg.expect_premultiplied = true }
+        opts.on("--target NAME", "Target engine (godot4 or generic)") { |v| cfg.target = Strata.parse_target(v) }
         opts.on("--strict", "Treat warnings as errors") { cfg.strict = true }
+        opts.on("-j N", "--jobs N", "Worker threads for parallel checking") { |v| cfg.jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| paths.concat(unknown) }
@@ -189,7 +315,7 @@ module Strata
         status = report.passed? ? "PASSED" : "FAILED"
         stdout.puts "Strata check #{status}: #{report.files_checked} file(s), #{report.error_count} error(s), #{report.warning_count} warning(s)"
         report.issues.each do |issue|
-          stdout.puts "  [#{issue.severity}] #{issue.rule} (#{issue.path}): #{issue.message}"
+          stdout.puts "  [#{issue.severity.label}] #{issue.rule} (#{issue.path}): #{issue.message}"
         end
       end
 

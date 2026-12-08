@@ -11,6 +11,7 @@ module Strata
         dst_x : Int32,
         dst_y : Int32,
         extrude : Int32 = 0,
+        rotated : Bool = false,
       ) : Nil
         raise ValidationError.new("extrude must be >= 0 (got #{extrude})") if extrude < 0
 
@@ -20,17 +21,24 @@ module Strata
         dh = dst.height
         src_pix = src.pixels
         dst_pix = dst.pixels
+        rw = rotated ? sh : sw
+        rh = rotated ? sw : sh
 
         dy = -extrude
-        while dy < sh + extrude
+        while dy < rh + extrude
           py = dst_y + dy
           if py >= 0 && py < dh
-            sy = dy.clamp(0, sh - 1)
             dx = -extrude
-            while dx < sw + extrude
+            while dx < rw + extrude
               px = dst_x + dx
               if px >= 0 && px < dw
-                sx = dx.clamp(0, sw - 1)
+                if rotated
+                  sx = dy.clamp(0, sw - 1)
+                  sy = (sh - 1 - dx).clamp(0, sh - 1)
+                else
+                  sx = dx.clamp(0, sw - 1)
+                  sy = dy.clamp(0, sh - 1)
+                end
                 s_idx = (sy * sw + sx) * 4
                 d_idx = (py * dw + px) * 4
                 dst_pix[d_idx] = src_pix[s_idx]

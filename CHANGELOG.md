@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to `strata` are documented in this file.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-08
+
+### Breaking Changes
+* Adopted typed `Strata::Severity` and `Strata::Target` aliases (`Luster::Severity` / `Luster::Target`), typed `Transforms::Resize::Filter`, and `Luster::Godot::ImportAuditor.parse` delegation.
+
+### Added
+* **Parallel Execution (`Strata::Parallel`):** Multi-core worker pool with `-Dexecution_context` support for `Packer.pack_directory`, `Packer.pack`, `Cooker.cook_directory`, and `Checker.run`.
+* **Atlas Packing Upgrades:**
+  * `MaxRectsBin` heuristics (`bssf`, `blsf`, `baf`, `best`), O(1) swap-remove free-rect pruning, and optional 90-degree rotation (`allow_rotation`).
+  * Compact auto-sizing (`compact: true`) for POT and non-POT pages, duplicate sprite content deduplication (`deduplicate: true`, `SpriteEntry#alias_of`, `PackManifest#deduplicated_count`), and `PackOptions#clean_stale` with manifest `files` tracking.
+  * Direct spritesheet-to-atlas packing (`Packer.pack_sheet`) and per-subfolder multi-atlas packing (`Packer.pack_grouped_directories`, `--group-by-dir`).
+  * Per-page and aggregate atlas occupancy telemetry (`sprite_count`, `used_pixels`, `fill_ratio`) and `--debug-overlay` (`<name>_<page>_debug.png`).
+* **2D Cooking & Spritesheet Workflows:**
+  * `Transforms::Resize::Filter` and `PotMode` (`stretch`, `pad`, `pad_top_left`), `scale`, `margin`, `premultiply_alpha`, and batch `Cooker.cook_directory`.
+  * Uniform grid/strip spritesheet slicing via `Transforms::Slice` and `strata slice`.
+* **Godot 4 & Checking:**
+  * `filter_clip`, `AtlasEmitter::AnimationConfig` (`fps`, `loop`, `frame_durations`), `NineSliceConfig` / `StyleBoxTexture` emission (`--nine-slice-config`), and `preserve_subdirs` `.tres` output.
+  * Expanded `.import` rules (`godot4.2d_normal_map_enabled`, `godot4.2d_detect_3d_enabled`, `godot4.2d_size_limit_downscale`, `godot4.2d_premult_alpha_mismatch`) and extended sprite/manifest budgets (`min_width`, `min_height`, `require_even_dimensions`, `forbid_fully_transparent`, `forbid_semitransparent`, `max_pages`, `min_fill_ratio`).
+  * `Strata.estimate_vram_bytes` supporting lossless RGBA8, BC7, ETC2, ASTC, and mipmaps.
+* **CI & Docs:** GitHub Actions workflow (`.github/workflows/ci.yml`), `CHANGELOG.md`, and expanded `README.md`.
+
+### Fixed
+* Fixed POT + margin dimension ordering and post-pad bleed in `Cooker`/`Resize`, relative `PageInfo#path` emission and POT compaction guards in `Packer`, sibling `.import` sidecar cleanup, subdirectory animation namespacing in `AtlasEmitter.detect_animations`, empty animation and Godot string-escaping guards in `AtlasEmitter`, `alpha_threshold` forwarding, and `.tres` path collision detection.
+
+## [0.1.0] - 2026-12-07
+
+### Added
+- Initial `strata` v0.1.0 release with `inspect`, `cook`, `pack`, `check`, MaxRects packing, and Godot 4 `AtlasTexture` / `SpriteFrames` / `.import` auditing.

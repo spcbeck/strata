@@ -1,10 +1,13 @@
+require "digest/sha256"
 require "json"
 require "luster"
 require "random/secure"
 require "../geometry"
+require "../parallel"
 require "../transforms/trim"
 require "../transforms/resize"
 require "../transforms/blit"
+require "../transforms/slice"
 require "../godot/atlas_emitter"
 require "./max_rects"
 
@@ -27,6 +30,17 @@ module Strata
       property? emit_json : Bool
       property? emit_godot_atlas : Bool
       property? emit_godot_sprite_frames : Bool
+      property? preserve_subdirs : Bool
+      property? godot_filter_clip : Bool
+      property animation_configs : Hash(String, Godot::AtlasEmitter::AnimationConfig)?
+      property nine_slice_configs : Hash(String, Godot::AtlasEmitter::NineSliceConfig)?
+      property heuristic : Heuristic
+      property? compact : Bool
+      property? deduplicate : Bool
+      property? allow_rotation : Bool
+      property? clean_stale : Bool
+      property? debug_overlay : Bool
+      property jobs : Int32
       property fps : Float64
       property res_root : String?
 
@@ -47,9 +61,25 @@ module Strata
         @emit_json : Bool = true,
         @emit_godot_atlas : Bool = false,
         @emit_godot_sprite_frames : Bool = false,
+        @preserve_subdirs : Bool = false,
+        @godot_filter_clip : Bool = false,
+        @animation_configs : Hash(String, Godot::AtlasEmitter::AnimationConfig)? = nil,
+        @nine_slice_configs : Hash(String, Godot::AtlasEmitter::NineSliceConfig)? = nil,
+        heuristic : Heuristic | String = Heuristic::Best,
+        @compact : Bool = true,
+        @deduplicate : Bool = true,
+        @allow_rotation : Bool = false,
+        @clean_stale : Bool = false,
+        @debug_overlay : Bool = false,
+        @jobs : Int32 = Parallel.default_jobs,
         @fps : Float64 = 12.0,
         @res_root : String? = nil,
       )
+        @heuristic = heuristic.is_a?(Heuristic) ? heuristic : Heuristic.parse(heuristic)
+      end
+
+      def heuristic=(value : String) : Heuristic
+        @heuristic = Heuristic.parse(value)
       end
     end
 
@@ -60,8 +90,19 @@ module Strata
       getter path : String
       getter width : Int32
       getter height : Int32
+      getter sprite_count : Int32 = 0
+      getter used_pixels : Int64 = 0_i64
+      getter fill_ratio : Float64 = 0.0
 
-      def initialize(@index : Int32, @path : String, @width : Int32, @height : Int32)
+      def initialize(
+        @index : Int32,
+        @path : String,
+        @width : Int32,
+        @height : Int32,
+        @sprite_count : Int32 = 0,
+        @used_pixels : Int64 = 0_i64,
+        @fill_ratio : Float64 = 0.0,
+      )
       end
     end
 
@@ -71,8 +112,18 @@ module Strata
       getter name : String
       getter pages : Array(PageInfo)
       getter sprites : Array(SpriteEntry)
+      getter deduplicated_count : Int32 = 0
+      getter fill_ratio : Float64 = 0.0
+      getter files : Array(String) = [] of String
 
-      def initialize(@name : String, @pages : Array(PageInfo), @sprites : Array(SpriteEntry))
+      def initialize(
+        @name : String,
+        @pages : Array(PageInfo),
+        @sprites : Array(SpriteEntry),
+        @deduplicated_count : Int32 = 0,
+        @fill_ratio : Float64 = 0.0,
+        @files : Array(String) = [] of String,
+      )
       end
     end
 
@@ -83,6 +134,8 @@ module Strata
       getter page_paths : Array(String)
       getter manifest_path : String?
       getter resource_paths : Array(String)
+      getter debug_paths : Array(String) = [] of String
+      getter stale_files_removed : Array(String) = [] of String
       getter warnings : Array(String)
 
       def initialize(
@@ -90,6 +143,8 @@ module Strata
         @page_paths : Array(String),
         @manifest_path : String? = nil,
         @resource_paths : Array(String) = [] of String,
+        @debug_paths : Array(String) = [] of String,
+        @stale_files_removed : Array(String) = [] of String,
         @warnings : Array(String) = [] of String,
       )
       end
@@ -99,17 +154,31 @@ module Strata
       name : String,
       image : Luster::Image,
       bounds : TrimBounds,
-      trimmed : Bool
+      trimmed : Bool,
+      content_hash : String
 
     private record PlacedSprite,
       sprite : PreparedSprite,
       x : Int32,
-      y : Int32
+      y : Int32,
+      rotated : Bool
+
+    private record PageLayout,
+      placements : Array(PlacedSprite),
+      width : Int32,
+      height : Int32
 
     # Packs multiple sprites into tight multi-page MaxRects texture atlases with optional
     # alpha-trimming, alpha-bleeding, edge extrusion, JSON manifest, and Godot 4 `.tres` outputs.
     module Packer
       IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga"}
+
+      def self.read_manifest(path : String) : PackManifest?
+        return unless File.file?(path)
+        PackManifest.from_json(File.read(path))
+      rescue JSON::ParseException
+        nil
+      end
 
       def self.pack_directory(source_dir : String, options : PackOptions, recursive : Bool = true) : PackResult
         raise ValidationError.new("Source directory does not exist: #{source_dir}") unless Dir.exists?(source_dir)
@@ -119,33 +188,132 @@ module Strata
         files.sort!
         raise PackError.new("No sprite images found in '#{source_dir}'") if files.empty?
 
-        inputs = files.map do |path|
-          rel = Path[File.expand_path(path)].relative_to(File.expand_path(source_dir)).to_s.gsub('\\', '/')
+        expanded_root = File.expand_path(source_dir)
+        inputs = Parallel.map(files, jobs: options.jobs) do |path|
+          rel = Path[File.expand_path(path)].relative_to(expanded_root).to_s.gsub('\\', '/')
           stem = rel.sub(/\.[^.\/]+\z/, "")
           img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
           {stem, img}
         end
 
         pack(inputs, options)
+      rescue ex : Luster::Error
+        raise Strata::Error.new(ex.message || "Failed reading atlas input image")
+      end
+
+      def self.pack_sheet(
+        sheet_path : String,
+        slice_options : Transforms::Slice::SliceOptions,
+        pack_options : PackOptions,
+      ) : PackResult
+        raise ValidationError.new("Input spritesheet not found: #{sheet_path}") unless File.file?(sheet_path)
+        effective_slice = slice_options
+        if effective_slice.prefix.nil?
+          effective_slice.prefix = File.basename(sheet_path, File.extname(sheet_path))
+        end
+
+        img = Luster.read(sheet_path, color_space: Luster::ColorSpace::SRGB)
+        frames = Transforms::Slice.slice_image(img, effective_slice)
+        raise PackError.new("No non-empty frames sliced from '#{sheet_path}'") if frames.empty?
+
+        pack(frames, pack_options)
+      rescue ex : Luster::Error
+        raise Error.new(ex.message || "Failed to pack spritesheet '#{sheet_path}'")
+      end
+
+      def self.pack_grouped_directories(source_dir : String, options : PackOptions) : Array(PackResult)
+        raise ValidationError.new("Source directory does not exist: #{source_dir}") unless Dir.exists?(source_dir)
+
+        root_images = [] of String
+        subdirs = [] of String
+
+        Dir.children(source_dir).sort!.each do |entry|
+          next if entry.starts_with?('.')
+          full = File.join(source_dir, entry)
+          next if File.symlink?(full)
+          if File.directory?(full)
+            subdirs << entry
+          elsif File.file?(full) && IMAGE_EXTS.includes?(File.extname(entry).downcase)
+            root_images << full
+          end
+        end
+
+        results = [] of PackResult
+        unless root_images.empty?
+          results << pack_directory(source_dir, options, recursive: false)
+        end
+
+        subdirs.each do |sub|
+          sub_dir = File.join(source_dir, sub)
+          sub_files = [] of String
+          collect_images(sub_dir, true, sub_files)
+          next if sub_files.empty?
+
+          sub_opts = options
+          sub_opts.name = sub
+          sub_opts.output_dir = File.join(options.output_dir, sub)
+          results << pack_directory(sub_dir, sub_opts, recursive: true)
+        end
+
+        raise PackError.new("No sprite images found in '#{source_dir}'") if results.empty?
+        results
       end
 
       def self.pack(inputs : Array({String, Luster::Image}), options : PackOptions) : PackResult
+        Strata.validate_output_format!(options.format)
         raise PackError.new("Cannot pack empty sprite list") if inputs.empty?
         raise ValidationError.new("max_width and max_height must be > 0") if options.max_width <= 0 || options.max_height <= 0
         raise ValidationError.new("padding and extrude must be >= 0") if options.padding < 0 || options.extrude < 0
+        has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
+        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice)
+          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, or StyleBoxTexture resources")
+        end
 
-        prepared = inputs.map do |name, img|
+        seen_names = Set(String).new
+        inputs.each do |(name, _)|
+          unless seen_names.add?(name)
+            raise ValidationError.new("Duplicate sprite name '#{name}' in atlas '#{options.name}'")
+          end
+        end
+
+        prepared = Parallel.map(inputs, jobs: options.jobs) do |(name, img)|
           trimmed_img, bounds = if options.trim?
                                   Transforms::Trim.trim(img, alpha_threshold: options.alpha_threshold)
                                 else
                                   {img.clone, TrimBounds.new(img.width, img.height, Rect.new(0, 0, img.width, img.height))}
                                 end
-          final_img = options.bleed? ? Luster::Transforms::Bleed.call(trimmed_img, radius: options.bleed_radius) : trimmed_img
-          PreparedSprite.new(name: name, image: final_img, bounds: bounds, trimmed: options.trim? && bounds.trimmed?)
+          final_img = options.bleed? ? Luster::Transforms::Bleed.call(trimmed_img, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : trimmed_img
+          PreparedSprite.new(
+            name: name,
+            image: final_img,
+            bounds: bounds,
+            trimmed: options.trim? && bounds.trimmed?,
+            content_hash: hash_image(final_img)
+          )
+        end
+
+        # Deduplicate deterministically in ascending name order so canonical choice is reproducible.
+        canonical_sprites = [] of PreparedSprite
+        aliases = Hash(String, Array(PreparedSprite)).new { |hash, key| hash[key] = [] of PreparedSprite }
+        dedup_count = 0
+
+        if options.deduplicate?
+          by_hash = {} of String => PreparedSprite
+          prepared.sort_by(&.name).each do |prep|
+            if canonical = by_hash[prep.content_hash]?
+              aliases[canonical.name] << prep
+              dedup_count += 1
+            else
+              by_hash[prep.content_hash] = prep
+              canonical_sprites << prep
+            end
+          end
+        else
+          canonical_sprites.concat(prepared)
         end
 
         # Deterministic descending sort by max dimension, then area, then name.
-        prepared.sort! do |a, b|
+        canonical_sprites.sort! do |a, b|
           cmp = Math.max(b.image.width, b.image.height) <=> Math.max(a.image.width, a.image.height)
           cmp = b.image.width.to_i64 * b.image.height <=> a.image.width.to_i64 * a.image.height if cmp == 0
           cmp == 0 ? (a.name <=> b.name) : cmp
@@ -153,119 +321,257 @@ module Strata
 
         extrude = options.extrude
         padding = options.padding
+        bin_max_w = options.pot? ? Transforms::Resize.prev_or_equal_pot(options.max_width) : options.max_width
+        bin_max_h = options.pot? ? Transforms::Resize.prev_or_equal_pot(options.max_height) : options.max_height
 
-        pages_placements = [] of Array(PlacedSprite)
-        bins = [] of MaxRectsBin
-
-        prepared.each do |prep|
+        canonical_sprites.each do |prep|
           slot_w = prep.image.width + 2 * extrude
           slot_h = prep.image.height + 2 * extrude
-          if slot_w > options.max_width || slot_h > options.max_height
-            raise PackError.new("Sprite '#{prep.name}' (#{slot_w}x#{slot_h} with extrude=#{extrude}) exceeds max page size #{options.max_width}x#{options.max_height}")
+          fits_normal = slot_w <= bin_max_w && slot_h <= bin_max_h
+          fits_rot = options.allow_rotation? && slot_h <= bin_max_w && slot_w <= bin_max_h
+          unless fits_normal || fits_rot
+            cap_note = options.pot? && (bin_max_w != options.max_width || bin_max_h != options.max_height) ? " (POT cap from #{options.max_width}x#{options.max_height})" : ""
+            raise PackError.new("Sprite '#{prep.name}' (#{slot_w}x#{slot_h} with extrude=#{extrude}) exceeds max page size #{bin_max_w}x#{bin_max_h}#{cap_note}")
           end
-
-          req_w = slot_w + padding
-          req_h = slot_h + padding
-
-          placed_rect : Rect? = nil
-          placed_page = -1
-
-          bins.each_with_index do |bin, idx|
-            if rect = bin.insert(req_w, req_h)
-              placed_rect = rect
-              placed_page = idx
-              break
-            end
-          end
-
-          unless placed_rect
-            new_bin = MaxRectsBin.new(options.max_width + padding, options.max_height + padding)
-            rect = new_bin.insert(req_w, req_h)
-            raise PackError.new("Failed to place sprite '#{prep.name}' into fresh atlas page") unless rect
-            bins << new_bin
-            pages_placements << [] of PlacedSprite
-            placed_rect = rect
-            placed_page = bins.size - 1
-          end
-
-          pages_placements[placed_page] << PlacedSprite.new(
-            sprite: prep,
-            x: placed_rect.x + extrude,
-            y: placed_rect.y + extrude
-          )
         end
 
-        Strata.mkdir_p(options.output_dir)
+        heuristics = options.heuristic.best? ? [Heuristic::BSSF, Heuristic::BLSF, Heuristic::BAF] : [options.heuristic]
+        best_pages : Array(PageLayout)? = nil
+        best_score : {Int32, Int64, Int32, Int32}? = nil
+
+        heuristics.each do |heur|
+          candidate_pages = layout_with_heuristic(canonical_sprites, bin_max_w, bin_max_h, padding, extrude, heur, options)
+          total_area = candidate_pages.sum { |page| page.width.to_i64 * page.height.to_i64 }
+          max_dim = candidate_pages.max_of { |page| Math.max(page.width, page.height) }
+          first_w = candidate_pages.first.width
+          score = {candidate_pages.size, total_area, max_dim, first_w}
+          if best_score.nil? || score < best_score
+            best_score = score
+            best_pages = candidate_pages
+          end
+        end
+
+        pages = best_pages || raise PackError.new("Failed to lay out atlas '#{options.name}'")
+
+        out_dir_abs = File.expand_path(options.output_dir)
+        manifest_abs = File.expand_path(File.join(out_dir_abs, "#{options.name}.json"))
+        prev_tracked = options.clean_stale? ? load_previous_tracked_files(manifest_abs, out_dir_abs) : [] of String
+
+        Strata.mkdir_p(out_dir_abs)
         ext = options.format.extension
         page_infos = [] of PageInfo
         page_paths = [] of String
         page_res_paths = {} of Int32 => String
         sprite_entries = [] of SpriteEntry
         warnings = [] of String
+        emitted_abs = [] of String
 
-        pages_placements.each_with_index do |placements, page_idx|
-          used_w = placements.max_of { |placed| placed.x + placed.sprite.image.width + extrude }
-          used_h = placements.max_of { |placed| placed.y + placed.sprite.image.height + extrude }
-          page_w = options.pot? ? Math.min(options.max_width, Transforms::Resize.next_pot(used_w)) : used_w
-          page_h = options.pot? ? Math.min(options.max_height, Transforms::Resize.next_pot(used_h)) : used_h
+        total_used_pixels = 0_i64
+        total_page_area = 0_i64
 
-          canvas = Luster::Image.new(page_w, page_h, Luster::ColorSpace::SRGB)
-          placements.each do |placed|
-            Transforms::Blit.blit_with_extrude(canvas, placed.sprite.image, placed.x, placed.y, extrude: extrude)
+        pages.each_with_index do |page, page_idx|
+          page_name = "#{options.name}_#{page_idx}#{ext}"
+          page_path = File.expand_path(File.join(out_dir_abs, page_name))
+          page_paths << page_path
+
+          page_used = page.placements.sum { |placed| placed.sprite.image.width.to_i64 * placed.sprite.image.height.to_i64 }
+          page_area = page.width.to_i64 * page.height.to_i64
+          page_fill = page_area > 0 ? (page_used.to_f64 / page_area.to_f64).round(4) : 0.0
+          total_used_pixels += page_used
+          total_page_area += page_area
+
+          page_infos << PageInfo.new(
+            index: page_idx,
+            path: page_name,
+            width: page.width,
+            height: page.height,
+            sprite_count: page.placements.size,
+            used_pixels: page_used,
+            fill_ratio: page_fill
+          )
+          if res_root = options.res_root
+            page_res_paths[page_idx] = Luster::Godot::MaterialEmitter.res_path(page_path, res_root)
+          end
+
+          page.placements.each do |placed|
+            reg_w = placed.rotated ? placed.sprite.image.height : placed.sprite.image.width
+            reg_h = placed.rotated ? placed.sprite.image.width : placed.sprite.image.height
+            region = Rect.new(placed.x, placed.y, reg_w, reg_h)
             b = placed.sprite.bounds
             sprite_entries << SpriteEntry.new(
               name: placed.sprite.name,
               page: page_idx,
-              region: Rect.new(placed.x, placed.y, placed.sprite.image.width, placed.sprite.image.height),
+              region: region,
               orig_w: b.orig_w,
               orig_h: b.orig_h,
               margin_left: b.margin_left,
               margin_top: b.margin_top,
-              trimmed: placed.sprite.trimmed
+              trimmed: placed.sprite.trimmed,
+              rotated: placed.rotated
             )
-          end
 
-          page_path = File.expand_path(File.join(options.output_dir, "#{options.name}_#{page_idx}#{ext}"))
-          write_image_atomic(page_path, canvas, options.format, options.quality)
-          page_paths << page_path
-          page_infos << PageInfo.new(index: page_idx, path: page_path, width: page_w, height: page_h)
-          if res_root = options.res_root
-            page_res_paths[page_idx] = Luster::Godot::MaterialEmitter.res_path(page_path, res_root)
+            aliases[placed.sprite.name].each do |alias_prep|
+              ab = alias_prep.bounds
+              sprite_entries << SpriteEntry.new(
+                name: alias_prep.name,
+                page: page_idx,
+                region: region,
+                orig_w: ab.orig_w,
+                orig_h: ab.orig_h,
+                margin_left: ab.margin_left,
+                margin_top: ab.margin_top,
+                trimmed: alias_prep.trimmed,
+                rotated: placed.rotated,
+                alias_of: placed.sprite.name
+              )
+            end
           end
         end
 
         sprite_entries.sort_by!(&.name)
-        manifest = PackManifest.new(name: options.name, pages: page_infos, sprites: sprite_entries)
 
-        manifest_path : String? = nil
-        if options.emit_json?
-          mp = File.expand_path(File.join(options.output_dir, "#{options.name}.json"))
-          write_text_atomic(mp, manifest.to_pretty_json)
-          manifest_path = mp
-        end
-
-        resource_paths = [] of String
-        if options.emit_godot_atlas? || options.emit_godot_sprite_frames?
+        # Validate & stage Godot .tres outputs before writing files or cleaning stale files.
+        tres_writes = [] of {String, String}
+        if options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice
           if options.res_root.nil?
             warnings << "Skipping Godot 4 .tres emission for atlas '#{options.name}' (res_root not specified)"
           else
+            frames_path = options.emit_godot_sprite_frames? ? File.expand_path(File.join(out_dir_abs, "#{options.name}_frames.tres")) : nil
+            seen_tres = {} of String => String
+
             if options.emit_godot_atlas?
               sprite_entries.each do |entry|
                 atlas_res = page_res_paths[entry.page]
-                tres = Godot::AtlasEmitter.emit_atlas_texture(atlas_res, entry)
-                safe_name = entry.name.tr("/\\", "_")
-                tres_path = File.expand_path(File.join(options.output_dir, "#{safe_name}.tres"))
-                write_text_atomic(tres_path, tres)
-                resource_paths << tres_path
+                tres = Godot::AtlasEmitter.emit_atlas_texture(atlas_res, entry, filter_clip: options.godot_filter_clip?)
+                tres_path = resolve_atlas_tres_path(out_dir_abs, entry.name, options.preserve_subdirs?)
+                if existing = seen_tres[tres_path]?
+                  raise PackError.new("Godot AtlasTexture path collision: sprites '#{existing}' and '#{entry.name}' both map to '#{tres_path}' (enable preserve_subdirs or rename sprites)")
+                end
+                if frames_path && tres_path == frames_path
+                  raise PackError.new("Godot AtlasTexture for sprite '#{entry.name}' collides with SpriteFrames output '#{frames_path}'")
+                end
+                seen_tres[tres_path] = entry.name
+                tres_writes << {tres_path, tres}
               end
             end
 
-            if options.emit_godot_sprite_frames?
+            if ns_configs = options.nine_slice_configs
+              unless ns_configs.empty?
+                sprite_entries.each do |entry|
+                  next unless ns = ns_configs[entry.name]?
+                  atlas_res = page_res_paths[entry.page]
+                  sb_tres = Godot::AtlasEmitter.emit_style_box_texture(
+                    atlas_res,
+                    margin_left: ns.left,
+                    margin_top: ns.top,
+                    margin_right: ns.right,
+                    margin_bottom: ns.bottom,
+                    region: entry.region
+                  )
+                  sb_path = resolve_atlas_tres_path(out_dir_abs, "#{entry.name}_stylebox", options.preserve_subdirs?)
+                  if existing = seen_tres[sb_path]?
+                    raise PackError.new("Godot StyleBoxTexture path collision: '#{existing}' and '#{entry.name}' both map to '#{sb_path}'")
+                  end
+                  if frames_path && sb_path == frames_path
+                    raise PackError.new("Godot StyleBoxTexture for sprite '#{entry.name}' collides with SpriteFrames output '#{frames_path}'")
+                  end
+                  seen_tres[sb_path] = entry.name
+                  tres_writes << {sb_path, sb_tres}
+                end
+              end
+            end
+
+            if frames_path
               anims = Godot::AtlasEmitter.detect_animations(sprite_entries)
-              frames_tres = Godot::AtlasEmitter.emit_sprite_frames(page_res_paths, anims, fps: options.fps)
-              frames_path = File.expand_path(File.join(options.output_dir, "#{options.name}_frames.tres"))
-              write_text_atomic(frames_path, frames_tres)
-              resource_paths << frames_path
+              frames_tres = Godot::AtlasEmitter.emit_sprite_frames(
+                page_res_paths,
+                anims,
+                fps: options.fps,
+                filter_clip: options.godot_filter_clip?,
+                animation_configs: options.animation_configs
+              )
+              tres_writes << {frames_path, frames_tres}
+            end
+          end
+        end
+
+        debug_paths = [] of String
+        pages.each_with_index do |page, page_idx|
+          canvas = Luster::Image.new(page.width, page.height, Luster::ColorSpace::SRGB)
+          page.placements.each do |placed|
+            Transforms::Blit.blit_with_extrude(
+              canvas,
+              placed.sprite.image,
+              placed.x,
+              placed.y,
+              extrude: extrude,
+              rotated: placed.rotated
+            )
+          end
+          page_path = page_paths[page_idx]
+          write_image_atomic(page_path, canvas, options.format, options.quality)
+          emitted_abs << page_path
+
+          if options.debug_overlay?
+            overlay = canvas.clone
+            page.placements.each do |placed|
+              rw = placed.rotated ? placed.sprite.image.height : placed.sprite.image.width
+              rh = placed.rotated ? placed.sprite.image.width : placed.sprite.image.height
+              if extrude > 0
+                draw_rect_outline(overlay, placed.x - extrude, placed.y - extrude, rw + 2 * extrude, rh + 2 * extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
+              end
+              draw_rect_outline(overlay, placed.x, placed.y, rw, rh, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
+            end
+            dbg_path = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_debug.png"))
+            write_image_atomic(dbg_path, overlay, Luster::Format::PNG, 90)
+            debug_paths << dbg_path
+            emitted_abs << dbg_path
+          end
+        end
+
+        resource_paths = [] of String
+        tres_writes.each do |(tres_path, content)|
+          write_text_atomic(tres_path, content)
+          resource_paths << tres_path
+          emitted_abs << tres_path
+        end
+
+        manifest_files = emitted_abs.map { |abs| relative_posix_path(abs, out_dir_abs) }
+        manifest_files << relative_posix_path(manifest_abs, out_dir_abs) if options.emit_json?
+        manifest_files.uniq!.sort!
+        manifest_fill = total_page_area > 0 ? (total_used_pixels.to_f64 / total_page_area.to_f64).round(4) : 0.0
+
+        manifest = PackManifest.new(
+          name: options.name,
+          pages: page_infos,
+          sprites: sprite_entries,
+          deduplicated_count: dedup_count,
+          fill_ratio: manifest_fill,
+          files: manifest_files
+        )
+
+        manifest_path : String? = nil
+        if options.emit_json?
+          write_text_atomic(manifest_abs, manifest.to_pretty_json)
+          manifest_path = manifest_abs
+          emitted_abs << manifest_abs
+        end
+
+        stale_removed = [] of String
+        if options.clean_stale? && !prev_tracked.empty?
+          emitted_set = emitted_abs.to_set
+          out_prefix = out_dir_abs.ends_with?(File::SEPARATOR) ? out_dir_abs : "#{out_dir_abs}#{File::SEPARATOR}"
+          prev_tracked.each do |old_abs|
+            next if emitted_set.includes?(old_abs)
+            next unless old_abs.starts_with?(out_prefix)
+            if File.file?(old_abs)
+              File.delete(old_abs)
+              stale_removed << old_abs
+            end
+            import_sidecar = "#{old_abs}.import"
+            if File.file?(import_sidecar)
+              File.delete(import_sidecar)
+              stale_removed << import_sidecar
             end
           end
         end
@@ -275,8 +581,256 @@ module Strata
           page_paths: page_paths,
           manifest_path: manifest_path,
           resource_paths: resource_paths,
+          debug_paths: debug_paths,
+          stale_files_removed: stale_removed,
           warnings: warnings
         )
+      end
+
+      private def self.draw_rect_outline(
+        image : Luster::Image,
+        x0 : Int32,
+        y0 : Int32,
+        w : Int32,
+        h : Int32,
+        r : Float32,
+        g : Float32,
+        b : Float32,
+        a : Float32,
+      ) : Nil
+        return if w <= 0 || h <= 0
+        x1 = x0 + w - 1
+        y1 = y0 + h - 1
+        iw = image.width
+        ih = image.height
+
+        (x0..x1).each do |x|
+          next if x < 0 || x >= iw
+          image.set_pixel(x, y0, r, g, b, a) if y0 >= 0 && y0 < ih
+          image.set_pixel(x, y1, r, g, b, a) if y1 >= 0 && y1 < ih
+        end
+        (y0..y1).each do |y|
+          next if y < 0 || y >= ih
+          image.set_pixel(x0, y, r, g, b, a) if x0 >= 0 && x0 < iw
+          image.set_pixel(x1, y, r, g, b, a) if x1 >= 0 && x1 < iw
+        end
+      end
+
+      private def self.layout_with_heuristic(
+        sprites : Array(PreparedSprite),
+        bin_max_w : Int32,
+        bin_max_h : Int32,
+        padding : Int32,
+        extrude : Int32,
+        heuristic : Heuristic,
+        options : PackOptions,
+      ) : Array(PageLayout)
+        pages_placements = [] of Array(PlacedSprite)
+        bins = [] of MaxRectsBin
+
+        sprites.each do |prep|
+          req_w = prep.image.width + 2 * extrude + padding
+          req_h = prep.image.height + 2 * extrude + padding
+
+          placed_rect : Rect? = nil
+          placed_rot = false
+          placed_page = -1
+
+          bins.each_with_index do |bin, idx|
+            if res = bin.insert_with_rotation(req_w, req_h, allow_rotation: options.allow_rotation?)
+              placed_rect, placed_rot = res
+              placed_page = idx
+              break
+            end
+          end
+
+          unless placed_rect
+            new_bin = MaxRectsBin.new(bin_max_w + padding, bin_max_h + padding, heuristic: heuristic)
+            res = new_bin.insert_with_rotation(req_w, req_h, allow_rotation: options.allow_rotation?)
+            raise PackError.new("Failed to place sprite '#{prep.name}' into fresh atlas page") unless res
+            placed_rect, placed_rot = res
+            bins << new_bin
+            pages_placements << [] of PlacedSprite
+            placed_page = bins.size - 1
+          end
+
+          pages_placements[placed_page] << PlacedSprite.new(
+            sprite: prep,
+            x: placed_rect.x + extrude,
+            y: placed_rect.y + extrude,
+            rotated: placed_rot
+          )
+        end
+
+        pages_placements.map do |placements|
+          compact_page(placements, bin_max_w, bin_max_h, padding, extrude, heuristic, options)
+        end
+      end
+
+      private def self.compact_page(
+        placements : Array(PlacedSprite),
+        bin_max_w : Int32,
+        bin_max_h : Int32,
+        padding : Int32,
+        extrude : Int32,
+        heuristic : Heuristic,
+        options : PackOptions,
+      ) : PageLayout
+        used_w, used_h = used_bounds(placements, extrude)
+        if options.pot?
+          base_w = Math.min(bin_max_w, Transforms::Resize.next_pot(used_w))
+          base_h = Math.min(bin_max_h, Transforms::Resize.next_pot(used_h))
+          return PageLayout.new(placements, base_w, base_h) unless options.compact?
+
+          base_score = {base_w.to_i64 * base_h.to_i64, Math.max(base_w, base_h), base_w}
+          page_sprites = placements.map(&.sprite)
+          total_slot_area = page_sprites.sum do |sprite|
+            (sprite.image.width + 2 * extrude).to_i64 * (sprite.image.height + 2 * extrude).to_i64
+          end
+
+          pot_widths = pot_candidates(bin_max_w)
+          pot_heights = pot_candidates(bin_max_h)
+          pot_pairs = [] of {Int64, Int32, Int32, Int32}
+          pot_widths.each do |pot_w|
+            pot_heights.each do |pot_h|
+              area = pot_w.to_i64 * pot_h.to_i64
+              next if area < total_slot_area
+              score = {area, Math.max(pot_w, pot_h), pot_w}
+              next if score >= base_score
+              pot_pairs << {area, Math.max(pot_w, pot_h), pot_w, pot_h}
+            end
+          end
+          pot_pairs.sort!
+
+          pot_pairs.each do |(_, _, pot_w, pot_h)|
+            if repacked = try_pack_single_page(page_sprites, pot_w, pot_h, padding, extrude, heuristic, options.allow_rotation?)
+              return PageLayout.new(repacked, pot_w, pot_h)
+            end
+          end
+
+          PageLayout.new(placements, base_w, base_h)
+        else
+          return PageLayout.new(placements, used_w, used_h) unless options.compact?
+
+          page_sprites = placements.map(&.sprite)
+          best_placements = placements
+          best_w = used_w
+          best_h = used_h
+          best_score = {used_w.to_i64 * used_h.to_i64, Math.max(used_w, used_h), used_w}
+
+          total_slot_area = page_sprites.sum do |sprite|
+            (sprite.image.width + 2 * extrude).to_i64 * (sprite.image.height + 2 * extrude).to_i64
+          end
+          min_w = page_sprites.max_of do |sprite|
+            sw = sprite.image.width + 2 * extrude
+            sh = sprite.image.height + 2 * extrude
+            options.allow_rotation? ? Math.min(sw, sh) : sw
+          end
+          sqrt_w = Math.sqrt(total_slot_area.to_f64)
+          width_candidates = [
+            sqrt_w.ceil.to_i32,
+            (sqrt_w * 1.1).ceil.to_i32,
+            (sqrt_w * 1.25).ceil.to_i32,
+          ].map(&.clamp(min_w, bin_max_w)).uniq!
+
+          width_candidates.each do |cand_w|
+            next unless repacked = try_pack_single_page(page_sprites, cand_w, bin_max_h, padding, extrude, heuristic, options.allow_rotation?)
+            cw, ch = used_bounds(repacked, extrude)
+            score = {cw.to_i64 * ch.to_i64, Math.max(cw, ch), cw}
+            if score < best_score
+              best_score = score
+              best_placements = repacked
+              best_w = cw
+              best_h = ch
+            end
+          end
+
+          PageLayout.new(best_placements, best_w, best_h)
+        end
+      end
+
+      private def self.try_pack_single_page(
+        sprites : Array(PreparedSprite),
+        bin_w : Int32,
+        bin_h : Int32,
+        padding : Int32,
+        extrude : Int32,
+        heuristic : Heuristic,
+        allow_rotation : Bool,
+      ) : Array(PlacedSprite)?
+        bin = MaxRectsBin.new(bin_w + padding, bin_h + padding, heuristic: heuristic)
+        placed = [] of PlacedSprite
+        sprites.each do |prep|
+          req_w = prep.image.width + 2 * extrude + padding
+          req_h = prep.image.height + 2 * extrude + padding
+          res = bin.insert_with_rotation(req_w, req_h, allow_rotation: allow_rotation)
+          return unless res
+          rect, rot = res
+          placed << PlacedSprite.new(sprite: prep, x: rect.x + extrude, y: rect.y + extrude, rotated: rot)
+        end
+        placed
+      end
+
+      private def self.used_bounds(placements : Array(PlacedSprite), extrude : Int32) : {Int32, Int32}
+        used_w = placements.max_of do |placed|
+          rw = placed.rotated ? placed.sprite.image.height : placed.sprite.image.width
+          placed.x + rw + extrude
+        end
+        used_h = placements.max_of do |placed|
+          rh = placed.rotated ? placed.sprite.image.width : placed.sprite.image.height
+          placed.y + rh + extrude
+        end
+        {used_w, used_h}
+      end
+
+      private def self.pot_candidates(max_val : Int32) : Array(Int32)
+        vals = [] of Int32
+        p = 1
+        while p <= max_val
+          vals << p
+          break if p > Int32::MAX // 2
+          p <<= 1
+        end
+        vals
+      end
+
+      private def self.hash_image(image : Luster::Image) : String
+        digest = Digest::SHA256.new
+        digest.update("#{image.width}x#{image.height}:")
+        digest.update(image.pixels.to_unsafe_bytes)
+        digest.final.hexstring
+      end
+
+      private def self.load_previous_tracked_files(manifest_path : String, out_dir_abs : String) : Array(String)
+        prev = read_manifest(manifest_path)
+        return [] of String unless prev
+
+        paths = if !prev.files.empty?
+                  prev.files.map { |rel| File.expand_path(rel, out_dir_abs) }
+                else
+                  prev.pages.map { |page| File.expand_path(page.path, out_dir_abs) }
+                end
+        paths << manifest_path
+        paths.uniq!
+        paths
+      end
+
+      private def self.relative_posix_path(abs_path : String, root_abs : String) : String
+        Path[abs_path].relative_to(root_abs).to_s.tr("\\", "/")
+      end
+
+      private def self.resolve_atlas_tres_path(output_dir : String, entry_name : String, preserve_subdirs : Bool) : String
+        if preserve_subdirs
+          rel = entry_name.tr("\\", "/").lstrip('/')
+          segments = rel.split('/')
+          if segments.empty? || segments.any? { |seg| seg.empty? || seg == "." || seg == ".." }
+            raise ValidationError.new("Invalid sprite name '#{entry_name}' for preserve_subdirs")
+          end
+          File.expand_path(File.join(output_dir, "#{rel}.tres"))
+        else
+          safe_name = entry_name.tr("/\\", "_")
+          File.expand_path(File.join(output_dir, "#{safe_name}.tres"))
+        end
       end
 
       private def self.collect_images(dir : String, recursive : Bool, out_files : Array(String)) : Nil

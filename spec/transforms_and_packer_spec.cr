@@ -87,4 +87,669 @@ describe "Strata 2D transforms, MaxRects packer, and Godot 4 emitters" do
       frames_tres.should contain("\"speed\": 10.0")
     end
   end
+
+  it "clamps MaxRects POT pages to prev_or_equal_pot when max dimensions are non-POT" do
+    with_temp_dir do |dir|
+      out_dir = File.join(dir, "out")
+      opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "pot_clamp",
+        max_width: 30,
+        max_height: 30,
+        padding: 0,
+        extrude: 0,
+        trim: false,
+        bleed: false,
+        pot: true,
+        emit_json: false
+      )
+
+      fit_inputs = [
+        {"a", make_sprite_with_border(10, 10, 0, 1.0_f32, 0.0_f32, 0.0_f32)},
+        {"b", make_sprite_with_border(10, 10, 0, 0.0_f32, 1.0_f32, 0.0_f32)},
+      ]
+      res = Strata::Atlas::Packer.pack(fit_inputs, opts)
+      res.manifest.pages.size.should eq(2)
+      res.manifest.pages.each do |page|
+        page.width.should eq(16)
+        page.height.should eq(16)
+      end
+
+      expect_raises(Strata::PackError, /POT cap from 30x30/) do
+        Strata::Atlas::Packer.pack(
+          [{"too_big", make_sprite_with_border(20, 10, 0, 1.0_f32, 0.0_f32, 0.0_f32)}],
+          opts
+        )
+      end
+    end
+  end
+
+  it "detects duplicate sprite names and Godot .tres path collisions unless preserve_subdirs is enabled" do
+    with_temp_dir do |dir|
+      res_root = File.join(dir, "game")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(out_dir)
+
+      a = make_sprite_with_border(4, 4, 0, 1.0_f32, 0.0_f32, 0.0_f32)
+      b = make_sprite_with_border(4, 4, 0, 0.0_f32, 1.0_f32, 0.0_f32)
+
+      expect_raises(Strata::ValidationError, /Duplicate sprite name/) do
+        Strata::Atlas::Packer.pack(
+          [{"dup", a}, {"dup", b}],
+          Strata::Atlas::PackOptions.new(output_dir: out_dir, trim: false, bleed: false)
+        )
+      end
+
+      flat_opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "ui",
+        trim: false,
+        bleed: false,
+        emit_godot_atlas: true,
+        res_root: res_root
+      )
+      expect_raises(Strata::PackError, /AtlasTexture path collision/) do
+        Strata::Atlas::Packer.pack([{"ui/btn_ok", a}, {"ui_btn/ok", b}], flat_opts)
+      end
+
+      subdir_opts = flat_opts
+      subdir_opts.preserve_subdirs = true
+      res = Strata::Atlas::Packer.pack([{"ui/btn_ok", a}, {"ui_btn/ok", b}], subdir_opts)
+      res.resource_paths.size.should eq(2)
+      File.file?(File.join(out_dir, "ui", "btn_ok.tres")).should be_true
+      File.file?(File.join(out_dir, "ui_btn", "ok.tres")).should be_true
+
+      frames_collision_opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "ui",
+        trim: false,
+        bleed: false,
+        emit_godot_atlas: true,
+        emit_godot_sprite_frames: true,
+        res_root: res_root
+      )
+      expect_raises(Strata::PackError, /collides with SpriteFrames/) do
+        Strata::Atlas::Packer.pack([{"ui_frames", a}], frames_collision_opts)
+      end
+    end
+  end
+
+  it "namespaces SpriteFrames animations by subdirectory and handles numeric frame names safely" do
+    region = Strata::Rect.new(0, 0, 8, 8)
+    entries = [
+      Strata::SpriteEntry.new("hero/walk_01", 0, region, 8, 8),
+      Strata::SpriteEntry.new("hero/walk_02", 0, region, 8, 8),
+      Strata::SpriteEntry.new("enemy/walk_01", 0, region, 8, 8),
+      Strata::SpriteEntry.new("enemy/walk_02", 0, region, 8, 8),
+      Strata::SpriteEntry.new("slash/01", 0, region, 8, 8),
+      Strata::SpriteEntry.new("slash/02", 0, region, 8, 8),
+      Strata::SpriteEntry.new("huge_999999999999_01", 0, region, 8, 8),
+      Strata::SpriteEntry.new("huge_999999999999_02", 0, region, 8, 8),
+    ]
+
+    anims = Strata::Godot::AtlasEmitter.detect_animations(entries)
+    anims.keys.sort!.should eq(["enemy/walk", "hero/walk", "huge_999999999999", "slash"])
+    anims["hero/walk"].map(&.name).should eq(["hero/walk_01", "hero/walk_02"])
+    anims["enemy/walk"].map(&.name).should eq(["enemy/walk_01", "enemy/walk_02"])
+    anims["slash"].map(&.name).should eq(["slash/01", "slash/02"])
+
+    flat_anims = Strata::Godot::AtlasEmitter.detect_animations(entries, namespace_dirs: false)
+    flat_anims["walk"].size.should eq(4)
+  end
+
+  it "forwards alpha_threshold to bleed in Resize and Packer and rejects non-2D formats" do
+    with_temp_dir do |dir|
+      img = Luster::Image.new(6, 6, Luster::ColorSpace::SRGB)
+      # Fill entire canvas with faint fringe alpha=0.05 and black RGB
+      6.times do |y|
+        6.times do |x|
+          img.set_pixel(x, y, 0.0_f32, 0.0_f32, 0.0_f32, 0.05_f32)
+        end
+      end
+      # Center 2x2 solid red
+      (2...4).each do |y|
+        (2...4).each do |x|
+          img.set_pixel(x, y, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+        end
+      end
+
+      # With alpha_threshold=0.1, Resize bleed treats alpha=0.05 as transparent and bleeds red RGB into (1, 2)
+      bled = Strata::Transforms::Resize.call(img, bleed: true, bleed_radius: 1, alpha_threshold: 0.1_f32)
+      bled.pixel(1, 2)[0].should be_close(1.0_f32, 0.001_f32)
+      bled.pixel(1, 2)[3].should be_close(0.05_f32, 0.001_f32)
+
+      # With trim + alpha_threshold=0.1, Packer crops away the 0.05 fringe down to 2x2
+      out_dir = File.join(dir, "pack_thresh")
+      res = Strata::Atlas::Packer.pack(
+        [{"dot", img}],
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          trim: true,
+          alpha_threshold: 0.1_f32,
+          bleed: true,
+          extrude: 0,
+          padding: 0
+        )
+      )
+      res.manifest.sprites[0].region.w.should eq(2)
+      res.manifest.sprites[0].region.h.should eq(2)
+
+      expect_raises(Strata::ValidationError, /Unsupported 2D output format/) do
+        Strata::Atlas::Packer.pack(
+          [{"dot", img}],
+          Strata::Atlas::PackOptions.new(output_dir: out_dir, format: Luster::Format::HDR)
+        )
+      end
+    end
+  end
+
+  it "packs 4x 64x64 sprites compactly into a 128x128 POT page instead of an elongated strip" do
+    with_temp_dir do |dir|
+      out_dir = File.join(dir, "compact_pot")
+      inputs = (1..4).map do |idx|
+        {"tile_#{idx}", make_sprite_with_border(64, 64, 0, idx * 0.2_f32, 0.5_f32, 0.8_f32)}
+      end
+      opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "tiles",
+        max_width: 2048,
+        max_height: 2048,
+        padding: 0,
+        extrude: 0,
+        trim: false,
+        bleed: false,
+        pot: true,
+        compact: true
+      )
+
+      res = Strata::Atlas::Packer.pack(inputs, opts)
+      res.manifest.pages.size.should eq(1)
+      res.manifest.pages[0].width.should eq(128)
+      res.manifest.pages[0].height.should eq(128)
+    end
+  end
+
+  it "deduplicates identical trimmed sprites into a single atlas region while preserving margins" do
+    with_temp_dir do |dir|
+      res_root = File.join(dir, "game")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(out_dir)
+
+      # Same 4x4 opaque core, different outer transparent padding
+      sprite_a = make_sprite_with_border(8, 8, 2, 0.9_f32, 0.4_f32, 0.1_f32)
+      sprite_b = make_sprite_with_border(12, 12, 4, 0.9_f32, 0.4_f32, 0.1_f32)
+
+      opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "dedup",
+        padding: 0,
+        extrude: 0,
+        trim: true,
+        bleed: false,
+        deduplicate: true,
+        emit_godot_atlas: true,
+        res_root: res_root
+      )
+
+      res = Strata::Atlas::Packer.pack([{"icon_a", sprite_a}, {"icon_b", sprite_b}], opts)
+      res.manifest.deduplicated_count.should eq(1)
+      res.manifest.pages[0].width.should eq(4)
+      res.manifest.pages[0].height.should eq(4)
+
+      entry_a = res.manifest.sprites.find! { |entry| entry.name == "icon_a" }
+      entry_b = res.manifest.sprites.find! { |entry| entry.name == "icon_b" }
+      entry_a.alias_of.should be_nil
+      entry_b.alias_of.should eq("icon_a")
+      entry_b.region.should eq(entry_a.region)
+      entry_b.margin_left.should eq(4)
+      entry_b.margin_top.should eq(4)
+
+      tres_b = File.read(File.join(out_dir, "icon_b.tres"))
+      tres_b.should contain("region = Rect2(0, 0, 4, 4)")
+      tres_b.should contain("margin = Rect2(4, 4, 8, 8)")
+    end
+  end
+
+  it "supports 90-degree rotation when allow_rotation is enabled and rejects rotation with Godot .tres" do
+    with_temp_dir do |dir|
+      out_dir = File.join(dir, "rot")
+      tall = Luster::Image.new(4, 20, Luster::ColorSpace::SRGB)
+      20.times do |y|
+        4.times do |x|
+          # Top pixel (y=0) is bright blue, rest is red
+          if y == 0
+            tall.set_pixel(x, y, 0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32)
+          else
+            tall.set_pixel(x, y, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+          end
+        end
+      end
+
+      opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "rot",
+        max_width: 24,
+        max_height: 8,
+        padding: 0,
+        extrude: 0,
+        trim: false,
+        bleed: false,
+        allow_rotation: true
+      )
+      res = Strata::Atlas::Packer.pack([{"tall_bar", tall}], opts)
+      entry = res.manifest.sprites[0]
+      entry.rotated?.should be_true
+      entry.region.w.should eq(20)
+      entry.region.h.should eq(4)
+
+      page_img = Luster.read(res.page_paths[0], color_space: Luster::ColorSpace::SRGB)
+      # In 90-deg CW rotation (sx = dy, sy = sh - 1 - dx): y=0 maps to dx = sh - 1 = 19
+      page_img.pixel(19, 0)[2].should be_close(1.0_f32, 0.01_f32)
+      page_img.pixel(0, 0)[0].should be_close(1.0_f32, 0.01_f32)
+
+      expect_raises(Strata::ValidationError, /allow_rotation/) do
+        Strata::Atlas::Packer.pack(
+          [{"tall_bar", tall}],
+          Strata::Atlas::PackOptions.new(
+            output_dir: out_dir,
+            allow_rotation: true,
+            emit_godot_atlas: true,
+            res_root: dir
+          )
+        )
+      end
+    end
+  end
+
+  it "packs large batches across MaxRects heuristics without overlapping regions" do
+    with_temp_dir do |dir|
+      inputs = (0...120).map do |idx|
+        w = 8 + (idx * 7) % 25
+        h = 8 + (idx * 11) % 25
+        {"s_#{idx.to_s.rjust(3, '0')}", make_sprite_with_border(w, h, 0, (idx % 5) * 0.2_f32, 0.4_f32, 0.6_f32)}
+      end
+
+      [
+        Strata::Atlas::Heuristic::BSSF,
+        Strata::Atlas::Heuristic::BLSF,
+        Strata::Atlas::Heuristic::BAF,
+        Strata::Atlas::Heuristic::Best,
+      ].each do |heur|
+        out_dir = File.join(dir, heur.label)
+        res = Strata::Atlas::Packer.pack(
+          inputs,
+          Strata::Atlas::PackOptions.new(
+            output_dir: out_dir,
+            max_width: 256,
+            max_height: 256,
+            padding: 1,
+            extrude: 0,
+            trim: false,
+            bleed: false,
+            heuristic: heur,
+            deduplicate: false,
+            jobs: 4
+          )
+        )
+        res.manifest.sprites.size.should eq(120)
+        res.manifest.pages.each_with_index do |page, page_idx|
+          rects = res.manifest.sprites.select { |entry| entry.page == page_idx }.map(&.region)
+          rects.each_with_index do |rect_a, i|
+            rect_a.right.should be <= page.width
+            rect_a.bottom.should be <= page.height
+            ((i + 1)...rects.size).each do |j|
+              rect_a.intersects?(rects[j]).should be_false
+            end
+          end
+        end
+      end
+    end
+  end
+
+  it "removes stale pages and .tres resources when clean_stale is enabled and runs directory pack in parallel" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "raw")
+      res_root = File.join(dir, "game")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(src_dir)
+      FileUtils.mkdir_p(out_dir)
+
+      Luster.write(File.join(src_dir, "a.png"), make_sprite_with_border(12, 12, 0, 0.9_f32, 0.1_f32, 0.1_f32))
+      Luster.write(File.join(src_dir, "b.png"), make_sprite_with_border(12, 12, 0, 0.1_f32, 0.9_f32, 0.1_f32))
+      Luster.write(File.join(src_dir, "c.png"), make_sprite_with_border(12, 12, 0, 0.1_f32, 0.1_f32, 0.9_f32))
+
+      opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "bag",
+        max_width: 20,
+        max_height: 20,
+        padding: 1,
+        extrude: 0,
+        trim: false,
+        bleed: false,
+        clean_stale: true,
+        emit_godot_atlas: true,
+        res_root: res_root,
+        jobs: 4
+      )
+
+      first = Strata::Atlas::Packer.pack_directory(src_dir, opts)
+      first.page_paths.size.should eq(3)
+      stale_page = first.page_paths[1]
+      stale_tres = File.join(out_dir, "b.tres")
+      File.file?(stale_page).should be_true
+      File.file?(stale_tres).should be_true
+
+      File.delete(File.join(src_dir, "b.png"))
+      File.delete(File.join(src_dir, "c.png"))
+
+      second = Strata::Atlas::Packer.pack_directory(src_dir, opts)
+      second.page_paths.size.should eq(1)
+      second.stale_files_removed.should contain(stale_page)
+      second.stale_files_removed.should contain(stale_tres)
+      File.file?(stale_page).should be_false
+      File.file?(stale_tres).should be_false
+      File.file?(File.join(out_dir, "a.tres")).should be_true
+      second.manifest.files.should contain("bag_0.png")
+      second.manifest.files.should contain("bag.json")
+    end
+  end
+
+  it "supports PotMode::Pad / PadTopLeft, scale, add_margin, and premultiply_alpha" do
+    rect_img = Luster::Image.new(10, 6, Luster::ColorSpace::SRGB)
+    6.times do |y|
+      10.times do |x|
+        rect_img.set_pixel(x, y, 0.8_f32, 0.4_f32, 0.2_f32, 0.5_f32)
+      end
+    end
+
+    padded_center = Strata::Transforms::Resize.call(rect_img, pot: true, pot_mode: Strata::Transforms::Resize::PotMode::Pad)
+    padded_center.width.should eq(16)
+    padded_center.height.should eq(8)
+    padded_center.pixel(0, 0)[3].should be_close(0.0_f32, 0.001_f32)
+    padded_center.pixel(3, 1)[0].should be_close(0.8_f32, 0.001_f32)
+
+    padded_tl = Strata::Transforms::Resize.call(rect_img, pot: true, pot_mode: "pad_top_left")
+    padded_tl.width.should eq(16)
+    padded_tl.height.should eq(8)
+    padded_tl.pixel(0, 0)[0].should be_close(0.8_f32, 0.001_f32)
+    padded_tl.pixel(10, 0)[3].should be_close(0.0_f32, 0.001_f32)
+
+    scaled_down = Strata::Transforms::Resize.call(rect_img, scale: 0.5, filter: "nearest")
+    scaled_down.width.should eq(5)
+    scaled_down.height.should eq(3)
+
+    margined = Strata::Transforms::Resize.add_margin(rect_img, 2)
+    margined.width.should eq(14)
+    margined.height.should eq(10)
+    margined.pixel(0, 0)[3].should be_close(0.0_f32, 0.001_f32)
+    margined.pixel(2, 2)[3].should be_close(0.5_f32, 0.001_f32)
+
+    premul = Strata::Transforms::Resize.premultiply_alpha(rect_img)
+    premul.pixel(0, 0)[0].should be_close(0.4_f32, 0.001_f32)
+    premul.pixel(0, 0)[1].should be_close(0.2_f32, 0.001_f32)
+    premul.pixel(0, 0)[2].should be_close(0.1_f32, 0.001_f32)
+    premul.pixel(0, 0)[3].should be_close(0.5_f32, 0.001_f32)
+  end
+
+  it "emits Godot filter_clip, AnimationConfig overrides, and StyleBoxTexture resources" do
+    with_temp_dir do |dir|
+      res_root = File.join(dir, "game")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(out_dir)
+
+      anim_cfg_path = File.join(dir, "anims.json")
+      File.write(anim_cfg_path, <<-JSON)
+        {
+          "walk": {
+            "fps": 24.0,
+            "loop": false,
+            "frame_durations": { "0": 2.5 }
+          }
+        }
+        JSON
+
+      configs = Strata::Godot::AtlasEmitter.load_animation_configs(anim_cfg_path)
+      inputs = [
+        {"walk_01", make_sprite_with_border(8, 8, 0, 0.9_f32, 0.2_f32, 0.2_f32)},
+        {"walk_02", make_sprite_with_border(8, 8, 0, 0.2_f32, 0.9_f32, 0.2_f32)},
+      ]
+      opts = Strata::Atlas::PackOptions.new(
+        output_dir: out_dir,
+        name: "hero",
+        trim: false,
+        bleed: false,
+        emit_godot_atlas: true,
+        emit_godot_sprite_frames: true,
+        godot_filter_clip: true,
+        animation_configs: configs,
+        res_root: res_root
+      )
+      Strata::Atlas::Packer.pack(inputs, opts)
+
+      atlas_tres = File.read(File.join(out_dir, "walk_01.tres"))
+      atlas_tres.should contain("filter_clip = true")
+
+      frames_tres = File.read(File.join(out_dir, "hero_frames.tres"))
+      frames_tres.should contain("filter_clip = true")
+      frames_tres.should contain("\"loop\": false")
+      frames_tres.should contain("\"speed\": 24.0")
+      frames_tres.should contain("\"duration\": 2.5")
+
+      stylebox = Strata::Godot::AtlasEmitter.emit_style_box_texture(
+        "res://atlases/panel.png",
+        margin_left: 4,
+        margin_top: 6,
+        margin_right: 4,
+        margin_bottom: 6,
+        region: Strata::Rect.new(0, 0, 32, 32)
+      )
+      stylebox.should contain("[gd_resource type=\"StyleBoxTexture\"")
+      stylebox.should contain("texture_margin_left = 4.0")
+      stylebox.should contain("texture_margin_top = 6.0")
+      stylebox.should contain("region_rect = Rect2(0, 0, 32, 32)")
+    end
+  end
+
+  it "slices uniform grid spritesheets by tile size or columns/rows with margin, spacing, and empty skip" do
+    with_temp_dir do |dir|
+      # 2x2 grid of 4x4 cells with margin=1, spacing=2 -> total size = 2*1 + 2*4 + 1*2 = 12x12
+      sheet = Luster::Image.new(12, 12, Luster::ColorSpace::SRGB)
+      # Cell (0,0) at (1,1), Cell (1,0) at (7,1), Cell (0,1) at (1,7) — leave (1,1) empty
+      [{1, 1, 1.0_f32}, {7, 1, 0.5_f32}, {1, 7, 0.2_f32}].each do |(ox, oy, r)|
+        4.times do |y|
+          4.times do |x|
+            sheet.set_pixel(ox + x, oy + y, r, 0.3_f32, 0.4_f32, 1.0_f32)
+          end
+        end
+      end
+
+      tile_frames = Strata::Transforms::Slice.slice_image(
+        sheet,
+        Strata::Transforms::Slice::SliceOptions.new(tile_width: 4, tile_height: 4, margin: 1, spacing: 2, prefix: "hit")
+      )
+      tile_frames.size.should eq(3)
+      tile_frames.map(&.[0]).should eq(["hit_00", "hit_01", "hit_02"])
+      tile_frames[0][1].width.should eq(4)
+      tile_frames[0][1].pixel(0, 0)[0].should be_close(1.0_f32, 0.001_f32)
+
+      col_frames = Strata::Transforms::Slice.slice_image(
+        sheet,
+        Strata::Transforms::Slice::SliceOptions.new(columns: 2, rows: 2, margin: 1, spacing: 2, skip_empty: false)
+      )
+      col_frames.size.should eq(4)
+
+      sheet_path = File.join(dir, "spark.png")
+      Luster.write(sheet_path, sheet)
+      out_dir = File.join(dir, "frames")
+      written = Strata::Transforms::Slice.slice_file(
+        sheet_path,
+        out_dir,
+        Strata::Transforms::Slice::SliceOptions.new(tile_width: 4, tile_height: 4, margin: 1, spacing: 2)
+      )
+      written.size.should eq(3)
+      File.file?(File.join(out_dir, "spark_00.png")).should be_true
+    end
+  end
+
+  it "tracks atlas fill_ratio and sprite_count, emits debug_overlay PNGs, and estimates 2D VRAM" do
+    with_temp_dir do |dir|
+      out_dir = File.join(dir, "debug_atlas")
+      inputs = [
+        {"a", make_sprite_with_border(8, 8, 0, 0.9_f32, 0.2_f32, 0.2_f32)},
+        {"b", make_sprite_with_border(8, 8, 0, 0.2_f32, 0.9_f32, 0.2_f32)},
+      ]
+      res = Strata::Atlas::Packer.pack(
+        inputs,
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          name: "dbg",
+          padding: 0,
+          extrude: 1,
+          trim: false,
+          bleed: false,
+          pot: true,
+          debug_overlay: true
+        )
+      )
+
+      res.manifest.pages[0].sprite_count.should eq(2)
+      res.manifest.pages[0].used_pixels.should eq(128)
+      res.manifest.pages[0].fill_ratio.should be_close(128.0 / (res.manifest.pages[0].width * res.manifest.pages[0].height), 0.001)
+      res.manifest.fill_ratio.should be_close(res.manifest.pages[0].fill_ratio, 0.001)
+      res.debug_paths.size.should eq(1)
+      File.file?(res.debug_paths[0]).should be_true
+      res.manifest.files.should contain("dbg_0_debug.png")
+
+      dbg_img = Luster.read(res.debug_paths[0], color_space: Luster::ColorSpace::SRGB)
+      # Extrude outline at (0, 0) is yellow (r=1.0, g=0.9, b=0.0)
+      dbg_img.pixel(0, 0)[0].should be_close(1.0_f32, 0.02_f32)
+      dbg_img.pixel(0, 0)[1].should be_close(0.9_f32, 0.02_f32)
+      # Inner sprite region outline at (1, 1) is green (r=0.0, g=1.0)
+      dbg_img.pixel(1, 1)[1].should be_close(1.0_f32, 0.02_f32)
+
+      Strata.estimate_vram_bytes(64, 64).should eq(16384_i64)
+      Strata.estimate_vram_bytes(64, 64, has_alpha: true, vram_format: Luster::VramFormat::BC7, mipmaps: false).should eq(4096_i64)
+      Strata.estimate_vram_bytes(64, 64, has_alpha: false, vram_format: Luster::VramFormat::ETC2, mipmaps: false).should eq(2048_i64)
+      Strata.estimate_vram_bytes(64, 64, has_alpha: true, vram_format: Luster::VramFormat::ASTC, mipmaps: true).should be > 4096_i64
+    end
+  end
+
+  it "emits StyleBoxTexture .tres from NineSliceConfig, packs sheets directly, and packs grouped directories" do
+    with_temp_dir do |dir|
+      res_root = File.join(dir, "game")
+      ui_out = File.join(res_root, "ui")
+      FileUtils.mkdir_p(ui_out)
+
+      ns_path = File.join(dir, "nine_slice.json")
+      File.write(ns_path, %({"panel": {"left": 3, "top": 4, "right": 5, "bottom": 6}}))
+      ns_configs = Strata::Godot::AtlasEmitter.load_nine_slice_configs(ns_path)
+
+      ns_res = Strata::Atlas::Packer.pack(
+        [{"panel", make_sprite_with_border(16, 16, 0, 0.3_f32, 0.6_f32, 0.9_f32)}],
+        Strata::Atlas::PackOptions.new(
+          output_dir: ui_out,
+          name: "ui",
+          trim: false,
+          bleed: false,
+          nine_slice_configs: ns_configs,
+          res_root: res_root
+        )
+      )
+      sb_path = File.join(ui_out, "panel_stylebox.tres")
+      ns_res.resource_paths.should contain(sb_path)
+      sb_text = File.read(sb_path)
+      sb_text.should contain("[gd_resource type=\"StyleBoxTexture\"")
+      sb_text.should contain("texture_margin_left = 3.0")
+      sb_text.should contain("texture_margin_bottom = 6.0")
+
+      # Direct spritesheet-to-atlas packing
+      sheet_path = File.join(dir, "hero_sheet.png")
+      sheet = Luster::Image.new(16, 8, Luster::ColorSpace::SRGB)
+      8.times do |y|
+        8.times do |x|
+          sheet.set_pixel(x, y, 0.9_f32, 0.2_f32, 0.2_f32, 1.0_f32)
+          sheet.set_pixel(8 + x, y, 0.2_f32, 0.9_f32, 0.2_f32, 1.0_f32)
+        end
+      end
+      Luster.write(sheet_path, sheet)
+
+      sheet_out = File.join(res_root, "hero_atlas")
+      sheet_res = Strata::Atlas::Packer.pack_sheet(
+        sheet_path,
+        Strata::Transforms::Slice::SliceOptions.new(columns: 2, rows: 1),
+        Strata::Atlas::PackOptions.new(
+          output_dir: sheet_out,
+          name: "hero",
+          trim: false,
+          bleed: false,
+          emit_godot_sprite_frames: true,
+          res_root: res_root
+        )
+      )
+      sheet_res.manifest.sprites.size.should eq(2)
+      File.read(File.join(sheet_out, "hero_frames.tres")).should contain("\"name\": &\"hero_sheet\"")
+
+      # Grouped subdirectories packing
+      grouped_src = File.join(dir, "grouped_src")
+      grouped_out = File.join(dir, "grouped_out")
+      FileUtils.mkdir_p(File.join(grouped_src, "ui"))
+      FileUtils.mkdir_p(File.join(grouped_src, "fx"))
+      Luster.write(File.join(grouped_src, "ui", "btn.png"), make_sprite_with_border(8, 8, 0, 1.0_f32, 0.0_f32, 0.0_f32))
+      Luster.write(File.join(grouped_src, "fx", "spark.png"), make_sprite_with_border(8, 8, 0, 0.0_f32, 1.0_f32, 0.0_f32))
+
+      grouped_results = Strata::Atlas::Packer.pack_grouped_directories(
+        grouped_src,
+        Strata::Atlas::PackOptions.new(output_dir: grouped_out, trim: false, bleed: false)
+      )
+      grouped_results.map(&.manifest.name).sort!.should eq(["fx", "ui"])
+      File.file?(File.join(grouped_out, "ui", "ui_0.png")).should be_true
+      File.file?(File.join(grouped_out, "fx", "fx_0.png")).should be_true
+    end
+  end
+
+  it "produces true POT dimensions with margin, bleeds padded POT borders, writes portable relative page paths, and cleans stale .import sidecars" do
+    with_temp_dir do |dir|
+      # 1. Cooker: pot + margin yields true POT (10x6 + margin 1 = 12x8 -> pad to 16x8) and bleeds padded border
+      sprite = make_sprite_with_border(10, 6, 0, 0.9_f32, 0.2_f32, 0.1_f32)
+      cooked = Strata::Cooker.cook_image(
+        sprite,
+        Strata::CookOptions.new(trim: false, pot: true, pot_mode: Strata::Transforms::Resize::PotMode::Pad, margin: 1, bleed: true, bleed_radius: 4)
+      )
+      cooked.width.should eq(16)
+      cooked.height.should eq(8)
+      # Corner (0, 0) was transparent padding and now carries bled RGB
+      cooked.pixel(0, 0)[0].should be > 0.5_f32
+
+      # 2. Packer: relative pages[].path portability + clean_stale deletes .import sidecars
+      src_dir = File.join(dir, "src")
+      out_dir = File.join(dir, "out")
+      FileUtils.mkdir_p(src_dir)
+      Luster.write(File.join(src_dir, "a.png"), make_sprite_with_border(8, 8, 0, 1.0_f32, 0.0_f32, 0.0_f32))
+      Luster.write(File.join(src_dir, "b.png"), make_sprite_with_border(8, 8, 0, 0.0_f32, 1.0_f32, 0.0_f32))
+
+      res2 = Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(output_dir: out_dir, name: "ui", max_width: 12, max_height: 12, trim: false, bleed: false, clean_stale: true)
+      )
+      res2.manifest.pages.size.should eq(2)
+      res2.manifest.pages[0].path.should eq("ui_0.png")
+      File.write(File.join(out_dir, "ui_1.png.import"), "[remap]\nimporter=\"texture\"\n")
+
+      # Move out_dir to another location and verify manifest check still passes cleanly
+      relocated = File.join(dir, "relocated")
+      FileUtils.cp_r(out_dir, relocated)
+      Strata::Checker.run([relocated], Strata::Checker::Config.new(require_pot: false)).passed?.should be_true
+
+      # Shrink back to 1 page; ui_1.png and ui_1.png.import must both be deleted
+      File.delete(File.join(src_dir, "b.png"))
+      res1 = Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(output_dir: out_dir, name: "ui", max_width: 32, max_height: 32, trim: false, bleed: false, clean_stale: true)
+      )
+      res1.manifest.pages.size.should eq(1)
+      File.file?(File.join(out_dir, "ui_1.png")).should be_false
+      File.file?(File.join(out_dir, "ui_1.png.import")).should be_false
+    end
+  end
 end

@@ -1,46 +1,212 @@
+require "json"
 require "luster"
 
 module Strata
   module Transforms
     # 2D sprite & UI resizer adding crisp `nearest` pixel-art scaling and POT snapping on top of `luster`.
     module Resize
+      enum Filter
+        Lanczos
+        Bicubic
+        Bilinear
+        Box
+        Nearest
+
+        def self.parse(str : String) : Filter
+          case str.strip.downcase
+          when "lanczos", "lanczos3" then Lanczos
+          when "bicubic", "cubic"    then Bicubic
+          when "bilinear", "linear"  then Bilinear
+          when "box"                 then Box
+          when "nearest", "point"    then Nearest
+          else
+            raise ValidationError.new("Unsupported resize filter '#{str}' (expected lanczos, bicubic, bilinear, box, or nearest)")
+          end
+        end
+
+        def label : String
+          case self
+          in Lanczos  then "lanczos"
+          in Bicubic  then "bicubic"
+          in Bilinear then "bilinear"
+          in Box      then "box"
+          in Nearest  then "nearest"
+          end
+        end
+
+        def to_json(json : JSON::Builder) : Nil
+          json.string(label)
+        end
+
+        def self.new(pull : JSON::PullParser) : self
+          parse(pull.read_string)
+        end
+
+        def to_luster_filter : Luster::Transforms::Resize::Filter
+          case self
+          in Lanczos  then Luster::Transforms::Resize::Filter::Lanczos
+          in Bicubic  then Luster::Transforms::Resize::Filter::Bicubic
+          in Bilinear then Luster::Transforms::Resize::Filter::Bilinear
+          in Box      then Luster::Transforms::Resize::Filter::Box
+          in Nearest
+            raise ValidationError.new("Nearest filter is handled natively by Strata::Transforms::Resize")
+          end
+        end
+      end
+
+      enum PotMode
+        Stretch
+        Pad
+        PadTopLeft
+
+        def self.parse(str : String) : PotMode
+          case str.strip.downcase
+          when "stretch"                  then Stretch
+          when "pad", "pad_center"        then Pad
+          when "pad_top_left", "top_left" then PadTopLeft
+          else
+            raise ValidationError.new("Unsupported POT mode '#{str}' (expected stretch, pad, or pad_top_left)")
+          end
+        end
+
+        def label : String
+          case self
+          in Stretch    then "stretch"
+          in Pad        then "pad"
+          in PadTopLeft then "pad_top_left"
+          end
+        end
+
+        def to_json(json : JSON::Builder) : Nil
+          json.string(label)
+        end
+
+        def self.new(pull : JSON::PullParser) : self
+          parse(pull.read_string)
+        end
+      end
+
       def self.call(
         image : Luster::Image,
         width : Int32? = nil,
         height : Int32? = nil,
         max_size : Int32? = nil,
-        filter : String = "lanczos",
+        filter : Filter | String = Filter::Lanczos,
         bleed : Bool = false,
         bleed_radius : Int32 = 4,
         pot : Bool = false,
+        alpha_threshold : Float32 = 0.0_f32,
+        scale : Float64? = nil,
+        pot_mode : PotMode | String = PotMode::Stretch,
       ) : Luster::Image
-        src = bleed ? Luster::Transforms::Bleed.call(image, radius: bleed_radius) : image
-        dst_w, dst_h = Luster::Transforms::Resize.resolve_dimensions(src.width, src.height, width, height, max_size)
+        resolved_filter = filter.is_a?(Filter) ? filter : Filter.parse(filter)
+        resolved_pot_mode = pot_mode.is_a?(PotMode) ? pot_mode : PotMode.parse(pot_mode)
+        if sc = scale
+          raise ValidationError.new("scale must be positive (got #{sc})") if sc <= 0.0
+        end
+
+        src = bleed ? Luster::Transforms::Bleed.call(image, radius: bleed_radius, alpha_threshold: alpha_threshold) : image
+        dst_w, dst_h = if (sc = scale) && width.nil? && height.nil?
+                         scaled_w = Math.max(1, (src.width.to_f64 * sc).round.to_i32)
+                         scaled_h = Math.max(1, (src.height.to_f64 * sc).round.to_i32)
+                         Luster::Transforms::Resize.resolve_dimensions(scaled_w, scaled_h, nil, nil, max_size)
+                       else
+                         Luster::Transforms::Resize.resolve_dimensions(src.width, src.height, width, height, max_size)
+                       end
 
         if pot
-          dst_w = next_pot(dst_w)
-          dst_h = next_pot(dst_h)
-          if max_px = max_size
-            dst_w = Math.min(dst_w, prev_or_equal_pot(max_px))
-            dst_h = Math.min(dst_h, prev_or_equal_pot(max_px))
+          if resolved_pot_mode.stretch?
+            dst_w = next_pot(dst_w)
+            dst_h = next_pot(dst_h)
+            if max_px = max_size
+              dst_w = Math.min(dst_w, prev_or_equal_pot(max_px))
+              dst_h = Math.min(dst_h, prev_or_equal_pot(max_px))
+            end
+          elsif max_px = max_size
+            cap = prev_or_equal_pot(max_px)
+            dst_w, dst_h = Luster::Transforms::Resize.resolve_dimensions(dst_w, dst_h, nil, nil, cap)
           end
         end
 
-        norm_filter = filter.strip.downcase
-        if norm_filter == "nearest" || norm_filter == "point"
-          return nearest(src, dst_w, dst_h)
+        resized = if resolved_filter.nearest?
+                    nearest(src, dst_w, dst_h)
+                  else
+                    Luster::Transforms::Resize.call(
+                      src,
+                      width: dst_w,
+                      height: dst_h,
+                      filter: resolved_filter.to_luster_filter,
+                      bleed: false
+                    )
+                  end
+
+        if pot && !resolved_pot_mode.stretch?
+          pot_w = next_pot(dst_w)
+          pot_h = next_pot(dst_h)
+          if pot_w != dst_w || pot_h != dst_h
+            ox = resolved_pot_mode.pad_top_left? ? 0 : (pot_w - dst_w) // 2
+            oy = resolved_pot_mode.pad_top_left? ? 0 : (pot_h - dst_h) // 2
+            padded = pad_canvas(resized, pot_w, pot_h, ox, oy)
+            return bleed ? Luster::Transforms::Bleed.call(padded, radius: bleed_radius, alpha_threshold: alpha_threshold) : padded
+          end
         end
 
-        luster_filter = Luster::Transforms::Resize::Filter.parse(norm_filter)
-        Luster::Transforms::Resize.call(
-          src,
-          width: dst_w,
-          height: dst_h,
-          filter: luster_filter,
-          bleed: false
-        )
+        resized
       rescue ex : Luster::Error
         raise ValidationError.new(ex.message || "2D resize failed")
+      end
+
+      def self.pad_canvas(
+        image : Luster::Image,
+        target_w : Int32,
+        target_h : Int32,
+        offset_x : Int32 = 0,
+        offset_y : Int32 = 0,
+      ) : Luster::Image
+        raise ValidationError.new("Target dimensions must be positive (got #{target_w}x#{target_h})") if target_w <= 0 || target_h <= 0
+        dst = Luster::Image.new(target_w, target_h, image.color_space)
+        src_w = image.width
+        src_h = image.height
+        src_pix = image.pixels
+        dst_pix = dst.pixels
+
+        y = 0
+        while y < src_h
+          dy = offset_y + y
+          if dy >= 0 && dy < target_h
+            x_start = Math.max(0, -offset_x)
+            x_end = Math.min(src_w, target_w - offset_x)
+            if x_end > x_start
+              src_off = (y * src_w + x_start) * 4
+              dst_off = (dy * target_w + offset_x + x_start) * 4
+              src_pix[src_off, (x_end - x_start) * 4].copy_to(dst_pix + dst_off)
+            end
+          end
+          y += 1
+        end
+        dst
+      end
+
+      def self.add_margin(image : Luster::Image, margin : Int32) : Luster::Image
+        raise ValidationError.new("margin must be >= 0 (got #{margin})") if margin < 0
+        return image.clone if margin == 0
+        pad_canvas(image, image.width + 2 * margin, image.height + 2 * margin, margin, margin)
+      end
+
+      def self.premultiply_alpha(image : Luster::Image) : Luster::Image
+        out = image.clone
+        pix = out.pixels
+        total = out.width * out.height
+        i = 0
+        while i < total
+          idx = i * 4
+          a = pix[idx + 3]
+          pix[idx] *= a
+          pix[idx + 1] *= a
+          pix[idx + 2] *= a
+          i += 1
+        end
+        out
       end
 
       def self.nearest(image : Luster::Image, dst_w : Int32, dst_h : Int32) : Luster::Image
