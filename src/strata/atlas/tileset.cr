@@ -36,6 +36,7 @@ module Strata
       property jobs : Int32
       property quantize_colors : Int32?
       property? dither : Bool
+      property? lossless : Bool
 
       def initialize(
         @output_dir : String = ".",
@@ -62,6 +63,7 @@ module Strata
         @jobs : Int32 = Parallel.default_jobs,
         @quantize_colors : Int32? = nil,
         @dither : Bool = true,
+        @lossless : Bool = false,
       )
       end
     end
@@ -413,7 +415,8 @@ module Strata
           options.format,
           options.quality,
           quantize_colors: options.quantize_colors,
-          dither: options.dither?
+          dither: options.dither?,
+          lossless: options.lossless?
         )
         emitted_abs = [image_path]
 

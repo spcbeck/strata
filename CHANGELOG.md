@@ -4,6 +4,25 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+* **Overlay Compositing, Opaque-Alpha Stripping & In-Place Cooking (`Cooker` / `LookDev`):**
+  * Added `LookDev.overlay` (`OverlayFit::Stretch | Center | Cover`) and `--overlay PATH` / `--overlay-fit stretch|center|cover` in `strata cook` for single-pass frame, border, and badge compositing.
+  * Added `--strip-opaque-alpha` (`CookOptions#strip_opaque_alpha`, `CookResult#alpha_stripped?`) to emit 24-bit RGB PNG/WebP without an alpha channel when every pixel has `alpha == 255`.
+  * Added `--in-place` atomic directory/file cooking (`Cooker.cook_directory(..., in_place: true, preserve_format: ...)`).
+* **Aspect Ratio, Exact Size, Godot `detect_3d` & Glob-Rule Manifests (`Checker` / `ImportAuditor`):**
+  * Added `--aspect-ratio W:H`, `--aspect-tol F` (default `0.01`), and `--exact-size WxH` dimension checks (`strata.aspect_ratio`, `strata.exact_size`).
+  * Updated `ImportAuditor` in `--target godot4` mode to flag both non-zero and missing `detect_3d/compress_to=0` on 2D texture `.import` sidecars.
+  * Added `--config PATH` JSON/YAML glob-rule manifest support (`Checker::RuleManifest`) for per-folder UI rules.
+* **Incremental Build Cache, Anchor Metrics, Caster Masks & Atlas Telemetry (`BuildCache` / `Packer`):**
+  * Added content-hash incremental skipping (`--cache DIR`) to `strata cook` (`CookOptions#cache_dir`, `CookResult#cached?`) and `strata pack` (`PackOptions#cache_dir`, `PackResult#cached?`).
+  * Added `emit_anchor_metrics` (`opaque_bounds`, `foot_y`, `foot_frac`) and `emit_caster_mask` (`*_mask.png` silhouette masks) in `Packer` / `Trim`.
+  * Added per-page and aggregate `vram_bytes` and `file_size` metrics alongside `fill_ratio` in `PageInfo`, `PackManifest`, and `PackResult` `--json` output, plus lossless WebP (`--lossless`) across `Cooker`, `Packer`, and `TileSet`.
+
+### Changed
+* Bumped `luster` dependency constraint to `~> 0.7.0`.
+
 ## [0.5.1] - 2026-12-09
 
 ### Changed

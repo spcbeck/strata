@@ -23,11 +23,11 @@ SHARDS_OVERRIDE=shard.override.yml shards install
 | Command | Purpose |
 | :--- | :--- |
 | `strata inspect` | Analyze sprite dimensions, transparency, trim bounds, wasted margin, or `.ase`/`.aseprite` metadata |
-| `strata cook` | Process single sprites, `.aseprite` frames, or directory trees (trim, scale, resize, bleed, POT pad/stretch, margin, premultiply alpha) |
-| `strata pack` | Pack sprites, sheets, or `.aseprite` animations/slices into MaxRects atlases with deduplication, JSON manifest, debug overlays, and Godot 4 `.tres` |
+| `strata cook` | Process single sprites, `.aseprite` frames, or directory trees (trim, scale, resize, overlay compositing, opaque-alpha stripping, bleed, POT pad/stretch, margin, premultiply alpha, atomic `--in-place`, `--cache`) |
+| `strata pack` | Pack sprites, sheets, or `.aseprite` animations/slices into MaxRects atlases with deduplication, `--cache` incremental builds, WebP lossless pages, VRAM/fill-ratio telemetry, JSON manifest, debug overlays, and Godot 4 `.tres` |
 | `strata slice` | Slice uniform grid/strip spritesheets or `.aseprite` animations into individual frame images |
 | `strata tileset` | Cook extruded grid or `.aseprite` tilesets + non-destructive Godot 4 `TileSet` / `TileSetAtlasSource` `.tres` |
-| `strata check` | Audit 2D sprite budgets, atlas manifest integrity/fill ratios, and Godot 4 2D `.import` sidecars |
+| `strata check` | Audit 2D sprite budgets, exact dimensions, aspect ratios, per-folder glob `--config` rules, atlas manifest integrity/fill ratios, and Godot 4 2D `.import` sidecars (`detect_3d/compress_to=0`, etc.) |
 
 Exit codes: `0` on success, `1` on validation/argument/IO error, `2` on check failure.
 
@@ -39,11 +39,15 @@ strata inspect ui/portraits/captain.png --alpha-threshold 0.02 --json
 strata cook raw/icon.png -o cooked/icon.png --scale 0.5 --pot --pot-mode pad --margin 2 --bleed --format png
 strata cook raw/ui -o cooked/ui --trim --bleed --jobs 8
 
-# Frame, sharpen, and polish portrait cards or outlined HUD icons in linear light
+# Frame, sharpen, composite a card border overlay, strip opaque alpha, and polish in linear light
 strata cook raw/portrait.png -o cooked/portrait_card.png \
-  --width 256 --height 256 --fit-mode cover --sharpen 0.45 --vignette 0.25 --corner-radius 16
+  --width 256 --height 192 --fit-mode cover --sharpen 0.45 --vignette 0.25 --corner-radius 16 \
+  --overlay assets/card_frame.png --overlay-fit stretch --strip-opaque-alpha --cache .strata-cache
 strata cook raw/badge.png -o cooked/badge.png \
   --outline-width 2 --outline-color "#ffffff" --shadow-offset 0,4 --shadow-blur 4 --shadow-color "#00000080"
+
+# Atomic in-place UI directory optimization pass with incremental content-hash caching
+strata cook assets/ui/cards --in-place --strip-opaque-alpha --cache .strata-cache --jobs 8
 
 # Slice a grid spritesheet into frames (skipping empty cells)
 strata slice raw/hero_sheet.png -o raw/hero --tile-width 64 --tile-height 64 --margin 1 --spacing 2
@@ -54,7 +58,7 @@ strata tileset raw/terrain_sheet.png -o cooked/tilesets --tile-width 16 --tile-h
 
 # Pack sprites into compact MaxRects atlas + Godot 4 AtlasTexture / SpriteFrames / StyleBoxTexture .tres
 strata pack raw/sprites -o cooked/ui_atlas --res-root ./game \
-  --trim --bleed --extrude 2 --pot --clean-stale \
+  --format webp --lossless --trim --bleed --extrude 2 --pot --clean-stale --cache .strata-cache \
   --godot-atlas --godot-frames --godot-filter-clip --anim-config anims.json --nine-slice-config panels.json
 
 # Pack each top-level subfolder into its own atlas, slice & pack a spritesheet, or pack an .aseprite file directly
@@ -63,9 +67,29 @@ strata pack raw/hero_sheet.png -o cooked/hero --columns 4 --rows 1 --res-root ./
 strata pack raw/hero.aseprite -o cooked/hero --res-root ./game --godot-frames --extrude 1
 strata pack raw/ui_panels.aseprite -o cooked/ui --extract-slices --res-root ./game --godot-atlas
 
-# Audit 2D sprite budgets, atlas manifests, and Godot 4 .import sidecars
-strata check assets/textures/portraits --max-size 1024 --forbid-unused-alpha --require-lossless --target godot4
+# Audit 2D sprite budgets, exact sizes, aspect ratios, per-folder glob rules, and Godot 4 .import sidecars
+strata check assets/textures/cards --exact-size 256x192 --aspect-ratio 4:3 --aspect-tol 0.01 --target godot4
+strata check assets/textures/ui --config ui_rules.yml --target godot4 --strict
 strata check cooked/ui_atlas/atlas.json --max-pages 2 --min-fill-ratio 0.5 --target godot4
+```
+
+### Glob-Rule Config Manifest (`--config PATH`)
+
+`strata check --config ui_rules.json` (or `.yml`/`.yaml`) supports `defaults` plus ordered `rules[]` with POSIX globs (`*`, `**`, `?`, `[...]`, `{a,b}`):
+
+```yaml
+defaults:
+  target: godot4
+  require_lossless: true
+rules:
+  - glob: "cards/**"
+    exact_size: "256x192"
+    aspect_ratio: "4:3"
+  - glob: "portraits/**"
+    aspect_ratio: "1:1"
+    aspect_tol: 0.01
+  - glob: "factions/*.png"
+    exact_size: "64x64"
 ```
 
 ## Library Usage
@@ -103,8 +127,10 @@ puts "Fill ratio: #{pack_result.manifest.fill_ratio}, deduplicated: #{pack_resul
 - `name`: Atlas base name.
 - `deduplicated_count`: Number of sprites aliased to identical trimmed pixel buffers.
 - `fill_ratio`: Aggregate `used_pixels / total_page_area` across all pages.
+- `vram_bytes`: Aggregate estimated uncompressed RGBA8 VRAM bytes across all pages.
+- `file_size`: Aggregate encoded disk size in bytes across all pages.
 - `files`: Sorted relative paths of all artifacts emitted for this atlas (pages, `.tres`, debug overlays, manifest).
-- `pages[]`: `{index, path, width, height, sprite_count, used_pixels, fill_ratio}`.
+- `pages[]`: `{index, path, width, height, sprite_count, used_pixels, fill_ratio, vram_bytes, file_size}`.
 - `sprites[]`: `{name, page, region: {x, y, w, h}, orig_w, orig_h, margin_left, margin_top, margin_w, margin_h, trimmed, rotated, alias_of}`.
 
 ## Geode Integration

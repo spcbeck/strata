@@ -41,6 +41,55 @@ module Strata
         TrimBounds.new(orig_w: w, orig_h: h, crop: crop)
       end
 
+      def self.compute_anchor_metrics(
+        image : Luster::Image,
+        alpha_threshold : UInt8 = 200_u8,
+        min_row_pixels : Int32 = 2,
+      ) : AnchorMetrics
+        raise ValidationError.new("anchor_min_row_pixels must be >= 1 (got #{min_row_pixels})") if min_row_pixels < 1
+
+        w = image.width
+        h = image.height
+        pix = image.pixels
+
+        min_x = w
+        min_y = h
+        max_x = -1
+        max_y = -1
+        foot_y = -1
+
+        y = 0
+        while y < h
+          off = y * w * 4 + 3
+          row_hits = 0
+          x = 0
+          while x < w
+            alpha_u8 = Luster::Codec::Binary.float_to_u8(pix[off])
+            if alpha_u8 >= alpha_threshold
+              min_x = x if x < min_x
+              max_x = x if x > max_x
+              min_y = y if y < min_y
+              max_y = y if y > max_y
+              row_hits += 1
+            end
+            off += 4
+            x += 1
+          end
+          foot_y = y if row_hits >= min_row_pixels
+          y += 1
+        end
+
+        if max_x < min_x || max_y < min_y
+          empty_foot_y = h > 0 ? h - 1 : 0
+          return AnchorMetrics.new(Rect.new(0, 0, 0, 0), empty_foot_y, 0.0)
+        end
+
+        opaque_bounds = Rect.new(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+        resolved_foot_y = foot_y >= 0 ? foot_y : max_y
+        foot_frac = h > 0 ? ((h - 1 - resolved_foot_y).to_f64 / h.to_f64).clamp(0.0, 1.0) : 0.0
+        AnchorMetrics.new(opaque_bounds, resolved_foot_y, foot_frac)
+      end
+
       def self.trim(image : Luster::Image, alpha_threshold : Float32 = 0.0_f32) : {Luster::Image, TrimBounds}
         bounds = compute_bounds(image, alpha_threshold: alpha_threshold)
         crop = bounds.crop

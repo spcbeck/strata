@@ -78,6 +78,7 @@ module Strata
         only_layers : Array(String)? = nil,
         exclude_layers : Array(String)? = nil,
         include_hidden : Bool = false,
+        lossless : Bool = false,
       ) : Array(String)
         Strata.validate_output_format!(format)
         raise ValidationError.new("Input spritesheet not found: #{input_path}") unless File.file?(input_path)
@@ -122,7 +123,7 @@ module Strata
 
         frames.map do |(name, frame_img)|
           out_path = File.join(out_abs, "#{name}#{ext}")
-          Util.write_image_atomic(out_path, frame_img, format, quality)
+          Util.write_image_atomic(out_path, frame_img, format, quality, lossless: lossless)
           out_path
         end
       rescue ex : Luster::Error

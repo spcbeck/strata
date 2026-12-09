@@ -38,6 +38,18 @@ module Strata
     end
   end
 
+  # Tight opaque bounds and ground-anchor metrics relative to original sprite dimensions.
+  struct AnchorMetrics
+    include JSON::Serializable
+
+    getter opaque_bounds : Rect
+    getter foot_y : Int32
+    getter foot_frac : Float64
+
+    def initialize(@opaque_bounds : Rect, @foot_y : Int32, @foot_frac : Float64)
+    end
+  end
+
   # Tight opaque crop bounds relative to original sprite dimensions.
   struct TrimBounds
     include JSON::Serializable
@@ -124,6 +136,9 @@ module Strata
     getter pivot_y : Int32? = nil
     getter user_data : String? = nil
     getter polygon : Array({Float64, Float64})? = nil
+    getter opaque_bounds : Rect? = nil
+    getter foot_y : Int32? = nil
+    getter foot_frac : Float64? = nil
 
     def initialize(
       @name : String,
@@ -140,6 +155,9 @@ module Strata
       @pivot_y : Int32? = nil,
       @user_data : String? = nil,
       @polygon : Array({Float64, Float64})? = nil,
+      @opaque_bounds : Rect? = nil,
+      @foot_y : Int32? = nil,
+      @foot_frac : Float64? = nil,
     )
       placed_w = @rotated ? @region.h : @region.w
       placed_h = @rotated ? @region.w : @region.h

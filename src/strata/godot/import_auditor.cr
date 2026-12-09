@@ -75,6 +75,16 @@ module Strata
               message: "2D UI/sprite texture has detect_3d/compress_to=#{d3d} in .import (expected 0)"
             )
           end
+        else
+          importer = parsed.sections["remap"]?.try(&.["importer"]?)
+          if importer.nil? || importer == "\"texture\"" || importer == "texture"
+            issues << Checker::Issue.new(
+              path: import_path,
+              rule: "godot4.2d_detect_3d_enabled",
+              severity: Severity::Warning,
+              message: "2D UI/sprite texture is missing detect_3d/compress_to=0 in .import (Godot 4 defaults to 1 / VRAM Compressed on 3D detection)"
+            )
+          end
         end
 
         if (w = width) && (h = height)

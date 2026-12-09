@@ -4,6 +4,7 @@ require "./strata/errors"
 require "./strata/util"
 require "./strata/parallel"
 require "./strata/geometry"
+require "./strata/cache"
 require "./strata/codec/aseprite"
 require "./strata/transforms/trim"
 require "./strata/transforms/resize"
@@ -23,7 +24,7 @@ require "./strata/checker"
 
 # Crystal 2D sprite, UI art, and MaxRects texture atlas pipeline library and CLI.
 module Strata
-  VERSION = "0.5.1"
+  VERSION = "0.6.0"
 
   alias Severity = Luster::Severity
   alias Target = Luster::Target

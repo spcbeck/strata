@@ -1,4 +1,5 @@
 require "json"
+require "yaml"
 require "luster"
 require "./geometry"
 require "./util"
@@ -26,12 +27,329 @@ module Strata
       end
     end
 
+    struct AspectRatio
+      getter width : Float64
+      getter height : Float64
+      getter label : String
+
+      def initialize(@width : Float64, @height : Float64, @label : String)
+      end
+
+      def ratio : Float64
+        @width / @height
+      end
+
+      def self.parse(raw : String) : AspectRatio
+        trimmed = raw.strip
+        parts = trimmed.split(':')
+        raise ValidationError.new("Invalid aspect ratio '#{raw}' (expected W:H, e.g. 4:3 or 1:1)") unless parts.size == 2
+        w = parts[0].strip.to_f64
+        h = parts[1].strip.to_f64
+        if !w.finite? || !h.finite? || w <= 0.0 || h <= 0.0
+          raise ValidationError.new("Aspect ratio components must be positive numbers (got '#{raw}')")
+        end
+        new(w, h, "#{parts[0].strip}:#{parts[1].strip}")
+      rescue ex : ArgumentError
+        raise ValidationError.new("Invalid aspect ratio '#{raw}': #{ex.message}")
+      end
+    end
+
+    struct ExactSize
+      getter width : Int32
+      getter height : Int32
+
+      def initialize(@width : Int32, @height : Int32)
+        raise ValidationError.new("Exact size dimensions must be positive (got #{@width}x#{@height})") if @width <= 0 || @height <= 0
+      end
+
+      def label : String
+        "#{@width}x#{@height}"
+      end
+
+      def self.parse(raw : String) : ExactSize
+        parts = raw.strip.downcase.split('x')
+        raise ValidationError.new("Invalid exact size '#{raw}' (expected WxH, e.g. 256x192)") unless parts.size == 2
+        w = parts[0].strip.to_i32
+        h = parts[1].strip.to_i32
+        new(w, h)
+      rescue ex : ArgumentError
+        raise ValidationError.new("Invalid exact size '#{raw}': #{ex.message}")
+      end
+    end
+
+    # :nodoc:
+    macro define_rule_override_properties
+      property max_width : Int32? = nil
+      property max_height : Int32? = nil
+      property min_width : Int32? = nil
+      property min_height : Int32? = nil
+      property max_size : Int32? = nil
+      property exact_size : String? = nil
+      property aspect_ratio : String? = nil
+      property aspect_tol : Float64? = nil
+      property max_file_size : Int64? = nil
+      property max_ram_bytes : Int64? = nil
+      property require_pot : Bool? = nil
+      property require_even_dimensions : Bool? = nil
+      property max_transparent_ratio : Float64? = nil
+      property max_wasted_margin_ratio : Float64? = nil
+      property forbid_unused_alpha : Bool? = nil
+      property forbid_fully_transparent : Bool? = nil
+      property forbid_semitransparent : Bool? = nil
+      property require_lossless : Bool? = nil
+      property max_pages : Int32? = nil
+      property min_fill_ratio : Float64? = nil
+      property target : String? = nil
+      property strict : Bool? = nil
+      property is_atlas : Bool? = nil
+      property expect_premultiplied : Bool? = nil
+    end
+
+    struct RuleOverride
+      include JSON::Serializable
+      include YAML::Serializable
+
+      Checker.define_rule_override_properties
+
+      def initialize
+      end
+
+      def validate! : Nil
+        if es = @exact_size
+          ExactSize.parse(es)
+        end
+        if ar = @aspect_ratio
+          AspectRatio.parse(ar)
+        end
+        if tol = @aspect_tol
+          raise ValidationError.new("aspect_tol must be finite and >= 0 (got #{tol})") if !tol.finite? || tol < 0.0
+        end
+        if tgt = @target
+          Strata.parse_target(tgt)
+        end
+      end
+
+      def apply_to(config : Config) : Config
+        out = config
+        if val = @max_width
+          out.max_width = val
+        end
+        if val = @max_height
+          out.max_height = val
+        end
+        if val = @min_width
+          out.min_width = val
+        end
+        if val = @min_height
+          out.min_height = val
+        end
+        if val = @max_size
+          out.max_size = val
+        end
+        if val = @exact_size
+          out.exact_size = val
+        end
+        if val = @aspect_ratio
+          out.aspect_ratio = val
+        end
+        if val = @aspect_tol
+          out.aspect_tolerance = val
+        end
+        if val = @max_file_size
+          out.max_file_size = val
+        end
+        if val = @max_ram_bytes
+          out.max_ram_bytes = val
+        end
+        unless @require_pot.nil?
+          out.require_pot = @require_pot == true
+        end
+        unless @require_even_dimensions.nil?
+          out.require_even_dimensions = @require_even_dimensions == true
+        end
+        if val = @max_transparent_ratio
+          out.max_transparent_ratio = val
+        end
+        if val = @max_wasted_margin_ratio
+          out.max_wasted_margin_ratio = val
+        end
+        unless @forbid_unused_alpha.nil?
+          out.forbid_unused_alpha = @forbid_unused_alpha == true
+        end
+        unless @forbid_fully_transparent.nil?
+          out.forbid_fully_transparent = @forbid_fully_transparent == true
+        end
+        unless @forbid_semitransparent.nil?
+          out.forbid_semitransparent = @forbid_semitransparent == true
+        end
+        unless @require_lossless.nil?
+          out.require_lossless = @require_lossless == true
+        end
+        if val = @max_pages
+          out.max_pages = val
+        end
+        if val = @min_fill_ratio
+          out.min_fill_ratio = val
+        end
+        if val = @target
+          out.target = val
+        end
+        unless @strict.nil?
+          out.strict = @strict == true
+        end
+        unless @is_atlas.nil?
+          out.is_atlas = @is_atlas == true
+        end
+        unless @expect_premultiplied.nil?
+          out.expect_premultiplied = @expect_premultiplied
+        end
+        out
+      end
+    end
+
+    struct RuleEntry
+      include JSON::Serializable
+      include YAML::Serializable
+
+      getter glob : String
+      Checker.define_rule_override_properties
+
+      def to_override : RuleOverride
+        ovr = RuleOverride.new
+        ovr.max_width = @max_width
+        ovr.max_height = @max_height
+        ovr.min_width = @min_width
+        ovr.min_height = @min_height
+        ovr.max_size = @max_size
+        ovr.exact_size = @exact_size
+        ovr.aspect_ratio = @aspect_ratio
+        ovr.aspect_tol = @aspect_tol
+        ovr.max_file_size = @max_file_size
+        ovr.max_ram_bytes = @max_ram_bytes
+        ovr.require_pot = @require_pot
+        ovr.require_even_dimensions = @require_even_dimensions
+        ovr.max_transparent_ratio = @max_transparent_ratio
+        ovr.max_wasted_margin_ratio = @max_wasted_margin_ratio
+        ovr.forbid_unused_alpha = @forbid_unused_alpha
+        ovr.forbid_fully_transparent = @forbid_fully_transparent
+        ovr.forbid_semitransparent = @forbid_semitransparent
+        ovr.require_lossless = @require_lossless
+        ovr.max_pages = @max_pages
+        ovr.min_fill_ratio = @min_fill_ratio
+        ovr.target = @target
+        ovr.strict = @strict
+        ovr.is_atlas = @is_atlas
+        ovr.expect_premultiplied = @expect_premultiplied
+        ovr
+      end
+    end
+
+    private struct RuleManifestFile
+      include JSON::Serializable
+      include YAML::Serializable
+
+      getter defaults : RuleOverride? = nil
+      getter rules : Array(RuleEntry)? = nil
+    end
+
+    class RuleManifest
+      record CompiledRule, glob : String, regex : Regex, has_slash : Bool, override : RuleOverride
+
+      getter base_dir : String?
+      getter defaults : RuleOverride?
+      getter rules : Array(CompiledRule)
+
+      def initialize(
+        @defaults : RuleOverride? = nil,
+        @rules : Array(CompiledRule) = [] of CompiledRule,
+        @base_dir : String? = nil,
+      )
+      end
+
+      def self.load(path : String) : RuleManifest
+        raise ValidationError.new("Check rule config file not found: #{path}") unless File.file?(path)
+        raw = File.read(path)
+        ext = File.extname(path).downcase
+        parsed = if ext == ".yml" || ext == ".yaml"
+                   RuleManifestFile.from_yaml(raw)
+                 else
+                   RuleManifestFile.from_json(raw)
+                 end
+
+        if defs = parsed.defaults
+          defs.validate!
+        end
+
+        compiled = (parsed.rules || [] of RuleEntry).map do |entry|
+          raise ValidationError.new("Check rule config glob cannot be empty") if entry.glob.strip.empty?
+          ovr = entry.to_override
+          ovr.validate!
+          norm_glob = entry.glob.tr("\\", "/")
+          CompiledRule.new(
+            glob: norm_glob,
+            regex: Util.compile_glob(norm_glob),
+            has_slash: norm_glob.includes?('/'),
+            override: ovr
+          )
+        end
+
+        new(
+          defaults: parsed.defaults,
+          rules: compiled,
+          base_dir: File.dirname(File.expand_path(path))
+        )
+      rescue ex : ValidationError
+        raise ex
+      rescue ex : JSON::ParseException | YAML::ParseException | File::Error
+        raise ValidationError.new("Failed to parse check rule config '#{path}': #{ex.message}")
+      end
+
+      def matching_overrides(file_path : String, root_dir : String? = nil) : Array(RuleOverride)
+        return [] of RuleOverride if @rules.empty?
+
+        abs_file = File.expand_path(file_path)
+        abs_posix = abs_file.tr("\\", "/")
+        base_name = File.basename(abs_posix)
+
+        candidates = [] of String
+        if rdir = root_dir
+          append_relative_candidate(candidates, abs_file, File.expand_path(rdir))
+        end
+        if bdir = @base_dir
+          append_relative_candidate(candidates, abs_file, bdir)
+        end
+        append_relative_candidate(candidates, abs_file, Dir.current)
+        candidates << abs_posix
+        candidates.uniq!
+
+        matched = [] of RuleOverride
+        @rules.each do |rule|
+          hits = if rule.has_slash
+                   candidates.any? { |cand| rule.regex.matches?(cand) }
+                 else
+                   rule.regex.matches?(base_name) || candidates.any? { |cand| rule.regex.matches?(cand) }
+                 end
+          matched << rule.override if hits
+        end
+        matched
+      end
+
+      private def append_relative_candidate(candidates : Array(String), abs_file : String, base : String) : Nil
+        rel = Path[abs_file].relative_to(base).to_s.tr("\\", "/")
+        return if rel == "." || rel == ".." || rel.starts_with?("../")
+        candidates << rel
+      end
+    end
+
     struct Config
       property max_width : Int32?
       property max_height : Int32?
       property min_width : Int32?
       property min_height : Int32?
       property max_size : Int32?
+      property exact_size : ExactSize?
+      property aspect_ratio : AspectRatio?
+      property aspect_tolerance : Float64
       property max_file_size : Int64?
       property max_ram_bytes : Int64?
       property? require_pot : Bool
@@ -49,6 +367,7 @@ module Strata
       property? is_atlas : Bool
       property expect_premultiplied : Bool?
       property jobs : Int32
+      property rule_manifest : RuleManifest?
 
       def initialize(
         @max_width : Int32? = nil,
@@ -56,6 +375,9 @@ module Strata
         @min_width : Int32? = nil,
         @min_height : Int32? = nil,
         @max_size : Int32? = nil,
+        exact_size : (ExactSize | String)? = nil,
+        aspect_ratio : (AspectRatio | String)? = nil,
+        @aspect_tolerance : Float64 = 0.01,
         @max_file_size : Int64? = nil,
         @max_ram_bytes : Int64? = nil,
         @require_pot : Bool = false,
@@ -73,12 +395,37 @@ module Strata
         @is_atlas : Bool = false,
         @expect_premultiplied : Bool? = nil,
         @jobs : Int32 = Parallel.default_jobs,
+        @rule_manifest : RuleManifest? = nil,
       )
         @target = Strata.parse_target(target)
+        @exact_size = exact_size.is_a?(ExactSize) ? exact_size : exact_size.try { |raw| ExactSize.parse(raw) }
+        @aspect_ratio = aspect_ratio.is_a?(AspectRatio) ? aspect_ratio : aspect_ratio.try { |raw| AspectRatio.parse(raw) }
+        if !@aspect_tolerance.finite? || @aspect_tolerance < 0.0
+          raise ValidationError.new("aspect_tolerance must be finite and >= 0 (got #{@aspect_tolerance})")
+        end
       end
 
       def target=(value : String?) : Target?
         @target = Strata.parse_target(value)
+      end
+
+      def exact_size=(value : String?) : ExactSize?
+        @exact_size = value.try { |raw| ExactSize.parse(raw) }
+      end
+
+      def aspect_ratio=(value : String?) : AspectRatio?
+        @aspect_ratio = value.try { |raw| AspectRatio.parse(raw) }
+      end
+
+      def resolve_for_path(path : String, root_dir : String? = nil) : Config
+        manifest = @rule_manifest
+        return self unless manifest
+
+        resolved = self
+        manifest.matching_overrides(path, root_dir).each do |ovr|
+          resolved = ovr.apply_to(resolved)
+        end
+        resolved
       end
 
       def needs_pixel_decode? : Bool
@@ -117,14 +464,21 @@ module Strata
         return check_atlas_manifest(paths[0], config)
       end
 
-      files = collect_images(paths)
-      per_file_issues = Parallel.map(files, jobs: config.jobs) do |path|
-        check_file(path, config)
+      files_with_roots = collect_images_with_roots(paths)
+      per_file_results = Parallel.map(files_with_roots, jobs: config.jobs) do |(path, root_dir)|
+        file_cfg = config.resolve_for_path(path, root_dir)
+        {file_cfg.strict?, check_file(path, file_cfg)}
       end
       issues = [] of Issue
-      per_file_issues.each { |file_issues| issues.concat(file_issues) }
+      strict_warning_failed = false
+      per_file_results.each do |(file_strict, file_issues)|
+        issues.concat(file_issues)
+        if file_strict && file_issues.any?(&.severity.warning?)
+          strict_warning_failed = true
+        end
+      end
 
-      build_report(files.size, issues, config)
+      build_report(files_with_roots.size, issues, config, strict_warning_failed: strict_warning_failed)
     end
 
     def self.check_atlas_manifest(manifest_path : String, config : Config = Config.new) : Report
@@ -201,10 +555,15 @@ module Strata
       build_report(existing_pages.size, issues, config)
     end
 
-    private def self.build_report(files_checked : Int32, issues : Array(Issue), config : Config) : Report
+    private def self.build_report(
+      files_checked : Int32,
+      issues : Array(Issue),
+      config : Config,
+      strict_warning_failed : Bool = false,
+    ) : Report
       error_count = issues.count(&.severity.error?)
       warning_count = issues.count(&.severity.warning?)
-      passed = error_count == 0 && (!config.strict? || warning_count == 0)
+      passed = error_count == 0 && !strict_warning_failed && (!config.strict? || warning_count == 0)
 
       Report.new(
         files_checked: files_checked,
@@ -248,6 +607,24 @@ module Strata
         if ms = config.max_size
           if info.width > ms || info.height > ms
             issues << Issue.new(path, "strata.max_size", Severity::Error, "Dimensions #{info.width}x#{info.height} exceed max_size #{ms}px")
+          end
+        end
+
+        if exact = config.exact_size
+          if info.width != exact.width || info.height != exact.height
+            issues << Issue.new(path, "strata.exact_size", Severity::Error, "Dimensions #{info.width}x#{info.height} do not match required exact size #{exact.label}")
+          end
+        end
+
+        if ar = config.aspect_ratio
+          actual = info.width.to_f64 / info.height.to_f64
+          if (actual - ar.ratio).abs > config.aspect_tolerance
+            issues << Issue.new(
+              path,
+              "strata.aspect_ratio",
+              Severity::Error,
+              "Aspect ratio #{actual.round(4)} (#{info.width}x#{info.height}) deviates from #{ar.label} (#{ar.ratio.round(4)}) by more than #{config.aspect_tolerance}"
+            )
           end
         end
 
@@ -334,19 +711,30 @@ module Strata
       issues
     end
 
-    private def self.collect_images(paths : Array(String)) : Array(String)
-      files = [] of String
+    private def self.collect_images_with_roots(paths : Array(String)) : Array({String, String?})
+      entries = [] of {String, String?}
+      seen = Set(String).new
       paths.each do |path|
         if File.directory?(path)
-          Util.collect_files(path, IMAGE_EXTS, true, files)
+          collected = [] of String
+          Util.collect_files(path, IMAGE_EXTS, true, collected)
+          collected.each do |file_path|
+            abs = File.expand_path(file_path)
+            if seen.add?(abs)
+              entries << {file_path, path}
+            end
+          end
         elsif File.file?(path)
-          files << path
+          abs = File.expand_path(path)
+          if seen.add?(abs)
+            entries << {path, nil}
+          end
         else
           raise ValidationError.new("Path does not exist: #{path}")
         end
       end
-      files.uniq!.sort!
-      files
+      entries.sort_by!(&.[0])
+      entries
     end
   end
 end

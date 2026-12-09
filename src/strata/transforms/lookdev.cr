@@ -1,9 +1,43 @@
+require "json"
 require "luster"
+require "./resize"
 
 module Strata
   module Transforms
-    # Linear-light 2D UI & sprite look-dev transforms (sharpen, vignette, rounded corners, outline, drop shadow).
+    # Linear-light 2D UI & sprite look-dev transforms (sharpen, vignette, rounded corners, overlay, outline, drop shadow).
     module LookDev
+      enum OverlayFit
+        Stretch
+        Center
+        Cover
+
+        def self.parse(str : String) : OverlayFit
+          case str.strip.downcase
+          when "stretch"               then Stretch
+          when "center", "centered"    then Center
+          when "cover", "crop", "fill" then Cover
+          else
+            raise ValidationError.new("Unsupported overlay fit mode '#{str}' (expected stretch, center, or cover)")
+          end
+        end
+
+        def label : String
+          case self
+          in Stretch then "stretch"
+          in Center  then "center"
+          in Cover   then "cover"
+          end
+        end
+
+        def to_json(json : JSON::Builder) : Nil
+          json.string(label)
+        end
+
+        def self.new(pull : JSON::PullParser) : self
+          parse(pull.read_string)
+        end
+      end
+
       # Linear-light RGBA color with straight alpha in `[0, 1]`.
       struct Color
         getter r : Float32
@@ -520,6 +554,95 @@ module Strata
             dst_pix[d_idx + 1] = out_g
             dst_pix[d_idx + 2] = out_b
             dst_pix[d_idx + 3] = out_a
+            x += 1
+          end
+          y += 1
+        end
+
+        dst
+      end
+
+      def self.overlay(
+        base : Luster::Image,
+        overlay_image : Luster::Image,
+        fit : OverlayFit | String = OverlayFit::Stretch,
+        filter : Resize::Filter | String = Resize::Filter::Lanczos,
+      ) : Luster::Image
+        resolved_fit = fit.is_a?(OverlayFit) ? fit : OverlayFit.parse(fit)
+        resolved_filter = filter.is_a?(Resize::Filter) ? filter : Resize::Filter.parse(filter)
+
+        bw = base.width
+        bh = base.height
+        dst = base.clone
+        dst_pix = dst.pixels
+
+        fg, ox, oy = case resolved_fit
+                     in .stretch?
+                       sized = if overlay_image.width == bw && overlay_image.height == bh
+                                 overlay_image
+                               else
+                                 Resize.call(
+                                   overlay_image,
+                                   width: bw,
+                                   height: bh,
+                                   filter: resolved_filter,
+                                   fit_mode: Resize::FitMode::Stretch
+                                 )
+                               end
+                       {sized, 0, 0}
+                     in .cover?
+                       sized = if overlay_image.width == bw && overlay_image.height == bh
+                                 overlay_image
+                               else
+                                 Resize.call(
+                                   overlay_image,
+                                   width: bw,
+                                   height: bh,
+                                   filter: resolved_filter,
+                                   fit_mode: Resize::FitMode::Cover
+                                 )
+                               end
+                       {sized, 0, 0}
+                     in .center?
+                       {overlay_image, (bw - overlay_image.width) // 2, (bh - overlay_image.height) // 2}
+                     end
+
+        fw = fg.width
+        fh = fg.height
+        fg_pix = fg.pixels
+
+        y_start = Math.max(0, oy)
+        y_end = Math.min(bh, oy + fh)
+        x_start = Math.max(0, ox)
+        x_end = Math.min(bw, ox + fw)
+        return dst if x_start >= x_end || y_start >= y_end
+
+        y = y_start
+        while y < y_end
+          fy = y - oy
+          x = x_start
+          while x < x_end
+            fx = x - ox
+            f_idx = (fy * fw + fx) * 4
+            fg_a = fg_pix[f_idx + 3]
+            if fg_a > 0.0_f32
+              d_idx = (y * bw + x) * 4
+              if fg_a >= 0.9999_f32
+                dst_pix[d_idx] = fg_pix[f_idx]
+                dst_pix[d_idx + 1] = fg_pix[f_idx + 1]
+                dst_pix[d_idx + 2] = fg_pix[f_idx + 2]
+                dst_pix[d_idx + 3] = 1.0_f32
+              else
+                out_r, out_g, out_b, out_a = composite_over(
+                  fg_pix[f_idx], fg_pix[f_idx + 1], fg_pix[f_idx + 2], fg_a,
+                  dst_pix[d_idx], dst_pix[d_idx + 1], dst_pix[d_idx + 2], dst_pix[d_idx + 3]
+                )
+                dst_pix[d_idx] = out_r
+                dst_pix[d_idx + 1] = out_g
+                dst_pix[d_idx + 2] = out_b
+                dst_pix[d_idx + 3] = out_a
+              end
+            end
             x += 1
           end
           y += 1

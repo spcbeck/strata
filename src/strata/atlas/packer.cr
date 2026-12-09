@@ -2,6 +2,7 @@ require "digest/sha256"
 require "json"
 require "luster"
 require "../geometry"
+require "../cache"
 require "../util"
 require "../codec/aseprite"
 require "../parallel"
@@ -53,6 +54,13 @@ module Strata
       property polygon_max_vertices : Int32
       property pivots : Hash(String, {Int32, Int32})?
       property user_data : Hash(String, String)?
+      property? lossless : Bool
+      property? emit_anchor_metrics : Bool
+      property anchor_alpha_threshold : UInt8
+      property anchor_min_row_pixels : Int32
+      property? emit_caster_mask : Bool
+      property caster_alpha_threshold : UInt8
+      property cache_dir : String?
 
       def initialize(
         @output_dir : String = ".",
@@ -92,12 +100,95 @@ module Strata
         @polygon_max_vertices : Int32 = 8,
         @pivots : Hash(String, {Int32, Int32})? = nil,
         @user_data : Hash(String, String)? = nil,
+        @lossless : Bool = false,
+        @emit_anchor_metrics : Bool = false,
+        @anchor_alpha_threshold : UInt8 = 200_u8,
+        @anchor_min_row_pixels : Int32 = 2,
+        @emit_caster_mask : Bool = false,
+        @caster_alpha_threshold : UInt8 = 200_u8,
+        @cache_dir : String? = nil,
       )
         @heuristic = heuristic.is_a?(Heuristic) ? heuristic : Heuristic.parse(heuristic)
       end
 
       def heuristic=(value : String) : Heuristic
         @heuristic = Heuristic.parse(value)
+      end
+
+      def options_signature : String
+        anim_sig = if cfgs = @animation_configs
+                     cfgs.keys.sort!.map do |anim_key|
+                       cfg = cfgs[anim_key]
+                       durs = cfg.frame_durations.try do |dur_map|
+                         dur_map.keys.sort!.map { |fidx| "#{fidx}:#{dur_map[fidx]}" }.join(",")
+                       end
+                       "#{anim_key}=#{cfg.fps},#{cfg.loop?},[#{durs}]"
+                     end.join(";")
+                   else
+                     ""
+                   end
+        ns_sig = if ns_cfgs = @nine_slice_configs
+                   ns_cfgs.keys.sort!.map do |ns_key|
+                     ns = ns_cfgs[ns_key]
+                     "#{ns_key}=#{ns.left},#{ns.top},#{ns.right},#{ns.bottom}"
+                   end.join(";")
+                 else
+                   ""
+                 end
+        pivots_sig = if pmap = @pivots
+                       pmap.keys.sort!.map { |pkey| "#{pkey}=#{pmap[pkey][0]},#{pmap[pkey][1]}" }.join(";")
+                     else
+                       ""
+                     end
+        ud_sig = if umap = @user_data
+                   umap.keys.sort!.map { |ukey| "#{ukey}=#{umap[ukey]}" }.join(";")
+                 else
+                   ""
+                 end
+        [
+          File.expand_path(@output_dir),
+          @name,
+          @max_width,
+          @max_height,
+          @padding,
+          @extrude,
+          @trim,
+          @alpha_threshold,
+          @bleed,
+          @bleed_radius,
+          @pot,
+          @format.label,
+          @quality,
+          @emit_json,
+          @emit_godot_atlas,
+          @emit_godot_sprite_frames,
+          @preserve_subdirs,
+          @godot_filter_clip,
+          anim_sig,
+          ns_sig,
+          @heuristic.label,
+          @compact,
+          @deduplicate,
+          @allow_rotation,
+          @clean_stale,
+          @debug_overlay,
+          @fps,
+          @res_root.try { |root| File.expand_path(root) },
+          @quantize_colors,
+          @dither,
+          @companion_suffixes.try(&.join(",")),
+          @emit_godot_canvas_texture,
+          @emit_godot_polygon_mesh,
+          @polygon_max_vertices,
+          pivots_sig,
+          ud_sig,
+          @lossless,
+          @emit_anchor_metrics,
+          @anchor_alpha_threshold,
+          @anchor_min_row_pixels,
+          @emit_caster_mask,
+          @caster_alpha_threshold,
+        ].join("|")
       end
     end
 
@@ -111,7 +202,10 @@ module Strata
       getter sprite_count : Int32 = 0
       getter used_pixels : Int64 = 0_i64
       getter fill_ratio : Float64 = 0.0
+      getter vram_bytes : Int64 = 0_i64
+      getter file_size : Int64 = 0_i64
       getter companions : Hash(String, String) = {} of String => String
+      getter mask_image : String? = nil
 
       def initialize(
         @index : Int32,
@@ -122,6 +216,9 @@ module Strata
         @used_pixels : Int64 = 0_i64,
         @fill_ratio : Float64 = 0.0,
         @companions : Hash(String, String) = {} of String => String,
+        @mask_image : String? = nil,
+        @vram_bytes : Int64 = 0_i64,
+        @file_size : Int64 = 0_i64,
       )
       end
     end
@@ -134,6 +231,8 @@ module Strata
       getter sprites : Array(SpriteEntry)
       getter deduplicated_count : Int32 = 0
       getter fill_ratio : Float64 = 0.0
+      getter vram_bytes : Int64 = 0_i64
+      getter file_size : Int64 = 0_i64
       getter files : Array(String) = [] of String
 
       def initialize(
@@ -143,6 +242,8 @@ module Strata
         @deduplicated_count : Int32 = 0,
         @fill_ratio : Float64 = 0.0,
         @files : Array(String) = [] of String,
+        @vram_bytes : Int64 = 0_i64,
+        @file_size : Int64 = 0_i64,
       )
       end
     end
@@ -153,11 +254,15 @@ module Strata
       getter manifest : PackManifest
       getter page_paths : Array(String)
       getter companion_paths : Array(String) = [] of String
+      getter mask_paths : Array(String) = [] of String
       getter manifest_path : String?
       getter resource_paths : Array(String)
       getter debug_paths : Array(String) = [] of String
       getter stale_files_removed : Array(String) = [] of String
       getter warnings : Array(String)
+      getter vram_bytes : Int64 = 0_i64
+      getter fill_ratio : Float64 = 0.0
+      getter? cached : Bool = false
 
       def initialize(
         @manifest : PackManifest,
@@ -168,7 +273,28 @@ module Strata
         @stale_files_removed : Array(String) = [] of String,
         @warnings : Array(String) = [] of String,
         @companion_paths : Array(String) = [] of String,
+        @mask_paths : Array(String) = [] of String,
+        @vram_bytes : Int64 = 0_i64,
+        @fill_ratio : Float64 = 0.0,
+        @cached : Bool = false,
       )
+      end
+
+      def with_cached(flag : Bool) : PackResult
+        PackResult.new(
+          manifest: @manifest,
+          page_paths: @page_paths,
+          manifest_path: @manifest_path,
+          resource_paths: @resource_paths,
+          debug_paths: @debug_paths,
+          stale_files_removed: @stale_files_removed,
+          warnings: @warnings,
+          companion_paths: @companion_paths,
+          mask_paths: @mask_paths,
+          vram_bytes: @vram_bytes,
+          fill_ratio: @fill_ratio,
+          cached: flag
+        )
       end
     end
 
@@ -178,7 +304,8 @@ module Strata
       bounds : TrimBounds,
       trimmed : Bool,
       content_hash : String,
-      hull : Transforms::Polygon::Hull? = nil
+      hull : Transforms::Polygon::Hull? = nil,
+      anchor_metrics : AnchorMetrics? = nil
 
     private record PlacedSprite,
       sprite : PreparedSprite,
@@ -226,6 +353,27 @@ module Strata
       ) : PackResult
         raise PackError.new("No sprite images found in '#{root_dir}'") if files.empty?
 
+        extra_sig = "files|#{only_layers.try(&.join(','))}|#{exclude_layers.try(&.join(','))}|#{include_hidden}"
+        with_pack_cache(options, files, extra_sig) do
+          pack_files_uncached(
+            files,
+            root_dir,
+            options,
+            only_layers: only_layers,
+            exclude_layers: exclude_layers,
+            include_hidden: include_hidden
+          )
+        end
+      end
+
+      private def self.pack_files_uncached(
+        files : Array(String),
+        root_dir : String,
+        options : PackOptions,
+        only_layers : Array(String)? = nil,
+        exclude_layers : Array(String)? = nil,
+        include_hidden : Bool = false,
+      ) : PackResult
         is_single_file = File.file?(root_dir)
         expanded_root = File.expand_path(root_dir)
         file_stems = files.map do |path|
@@ -383,11 +531,26 @@ module Strata
           effective_slice.prefix = File.basename(sheet_path, File.extname(sheet_path))
         end
 
-        img = Luster.read(sheet_path, color_space: Luster::ColorSpace::SRGB)
-        frames = Transforms::Slice.slice_image(img, effective_slice)
-        raise PackError.new("No non-empty frames sliced from '#{sheet_path}'") if frames.empty?
+        extra_sig = [
+          "sheet",
+          effective_slice.tile_width,
+          effective_slice.tile_height,
+          effective_slice.columns,
+          effective_slice.rows,
+          effective_slice.margin,
+          effective_slice.spacing,
+          effective_slice.prefix,
+          effective_slice.skip_empty?,
+          effective_slice.alpha_threshold,
+        ].join("|")
 
-        pack(frames, pack_options)
+        with_pack_cache(pack_options, [sheet_path], extra_sig) do
+          img = Luster.read(sheet_path, color_space: Luster::ColorSpace::SRGB)
+          frames = Transforms::Slice.slice_image(img, effective_slice)
+          raise PackError.new("No non-empty frames sliced from '#{sheet_path}'") if frames.empty?
+
+          pack(frames, pack_options)
+        end
       rescue ex : Luster::Error
         raise Error.new(ex.message || "Failed to pack spritesheet '#{sheet_path}'")
       end
@@ -440,6 +603,30 @@ module Strata
         prefix : String? = nil,
       ) : PackResult
         raise ValidationError.new("Input Aseprite file not found: #{aseprite_path}") unless File.file?(aseprite_path)
+
+        extra_sig = "ase|#{only_layers.try(&.join(','))}|#{exclude_layers.try(&.join(','))}|#{include_hidden}|#{extract_slices}|#{prefix}"
+        with_pack_cache(options, [aseprite_path], extra_sig) do
+          pack_aseprite_uncached(
+            aseprite_path,
+            options,
+            only_layers: only_layers,
+            exclude_layers: exclude_layers,
+            include_hidden: include_hidden,
+            extract_slices: extract_slices,
+            prefix: prefix
+          )
+        end
+      end
+
+      private def self.pack_aseprite_uncached(
+        aseprite_path : String,
+        options : PackOptions,
+        only_layers : Array(String)? = nil,
+        exclude_layers : Array(String)? = nil,
+        include_hidden : Bool = false,
+        extract_slices : Bool = false,
+        prefix : String? = nil,
+      ) : PackResult
         doc = Codec::Aseprite.read(
           aseprite_path,
           only_layers: only_layers,
@@ -515,6 +702,7 @@ module Strata
         raise PackError.new("Cannot pack empty sprite list") if inputs.empty?
         raise ValidationError.new("max_width and max_height must be > 0") if options.max_width <= 0 || options.max_height <= 0
         raise ValidationError.new("padding and extrude must be >= 0") if options.padding < 0 || options.extrude < 0
+        raise ValidationError.new("anchor_min_row_pixels must be >= 1") if options.anchor_min_row_pixels < 1
         has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
         if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh?)
           raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, or Polygon2D resources")
@@ -551,6 +739,14 @@ module Strata
             end
           end
 
+          anchor_metrics = if options.emit_anchor_metrics?
+                             Transforms::Trim.compute_anchor_metrics(
+                               img,
+                               alpha_threshold: options.anchor_alpha_threshold,
+                               min_row_pixels: options.anchor_min_row_pixels
+                             )
+                           end
+
           trimmed_img, bounds = if options.trim?
                                   Transforms::Trim.trim(img, alpha_threshold: options.alpha_threshold)
                                 else
@@ -574,7 +770,8 @@ module Strata
             bounds: bounds,
             trimmed: options.trim? && bounds.trimmed?,
             content_hash: hash,
-            hull: hull
+            hull: hull,
+            anchor_metrics: anchor_metrics
           )
         end
 
@@ -686,6 +883,8 @@ module Strata
           total_used_pixels += page_used
           total_page_area += page_area
 
+          mask_name = options.emit_caster_mask? ? "#{options.name}_#{page_idx}_mask.png" : nil
+
           page_infos << PageInfo.new(
             index: page_idx,
             path: page_name,
@@ -694,7 +893,8 @@ module Strata
             sprite_count: page.placements.size,
             used_pixels: page_used,
             fill_ratio: page_fill,
-            companions: comp_manifest_map
+            companions: comp_manifest_map,
+            mask_image: mask_name
           )
           if res_root = options.res_root
             diffuse_res = Luster::Godot::MaterialEmitter.res_path(page_path, res_root)
@@ -858,7 +1058,8 @@ module Strata
             options.format,
             options.quality,
             quantize_colors: options.quantize_colors,
-            dither: options.dither?
+            dither: options.dither?,
+            lossless: options.lossless?
           )
 
           if encode_comp_map = companions
@@ -884,9 +1085,18 @@ module Strata
                 options.format,
                 options.quality,
                 quantize_colors: comp_quant,
-                dither: options.dither?
+                dither: options.dither?,
+                lossless: options.lossless?
               )
             end
+          end
+
+          mask_path : String? = nil
+          if options.emit_caster_mask?
+            mask_img = build_caster_mask(canvas, options.caster_alpha_threshold)
+            mask = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_mask.png"))
+            Util.write_gray_png_atomic(mask, mask_img)
+            mask_path = mask
           end
 
           dbg_path : String? = nil
@@ -905,16 +1115,43 @@ module Strata
             dbg_path = dbg
           end
 
-          {page_path, dbg_path}
+          {page_path, dbg_path, mask_path, File.size(page_path)}
         end
 
         debug_paths = [] of String
-        encoded_pages.each do |(page_path, dbg_path)|
+        mask_paths = [] of String
+        final_page_infos = Array(PageInfo).new(page_infos.size)
+        manifest_vram = 0_i64
+        manifest_file_size = 0_i64
+
+        encoded_pages.each_with_index do |(page_path, dbg_path, mask_path, page_file_size), page_idx|
           emitted_abs << page_path
           if dbg = dbg_path
             debug_paths << dbg
             emitted_abs << dbg
           end
+          if mask = mask_path
+            mask_paths << mask
+            emitted_abs << mask
+          end
+
+          base_info = page_infos[page_idx]
+          page_vram = Strata.estimate_vram_bytes(base_info.width, base_info.height)
+          manifest_vram += page_vram
+          manifest_file_size += page_file_size
+          final_page_infos << PageInfo.new(
+            index: base_info.index,
+            path: base_info.path,
+            width: base_info.width,
+            height: base_info.height,
+            sprite_count: base_info.sprite_count,
+            used_pixels: base_info.used_pixels,
+            fill_ratio: base_info.fill_ratio,
+            companions: base_info.companions,
+            mask_image: base_info.mask_image,
+            vram_bytes: page_vram,
+            file_size: page_file_size
+          )
         end
 
         resource_paths = [] of String
@@ -931,11 +1168,13 @@ module Strata
 
         manifest = PackManifest.new(
           name: options.name,
-          pages: page_infos,
+          pages: final_page_infos,
           sprites: sprite_entries,
           deduplicated_count: dedup_count,
           fill_ratio: manifest_fill,
-          files: manifest_files
+          files: manifest_files,
+          vram_bytes: manifest_vram,
+          file_size: manifest_file_size
         )
 
         manifest_path : String? = nil
@@ -972,7 +1211,11 @@ module Strata
           debug_paths: debug_paths,
           stale_files_removed: stale_removed,
           warnings: warnings,
-          companion_paths: companion_paths
+          companion_paths: companion_paths,
+          mask_paths: mask_paths,
+          vram_bytes: manifest_vram,
+          fill_ratio: manifest_fill,
+          cached: false
         )
       end
 
@@ -1225,8 +1468,27 @@ module Strata
           pivot_x: pivot.try(&.[0]),
           pivot_y: pivot.try(&.[1]),
           user_data: ud,
-          polygon: prep.hull.try(&.vertices)
+          polygon: prep.hull.try(&.vertices),
+          opaque_bounds: prep.anchor_metrics.try(&.opaque_bounds),
+          foot_y: prep.anchor_metrics.try(&.foot_y),
+          foot_frac: prep.anchor_metrics.try(&.foot_frac)
         )
+      end
+
+      private def self.build_caster_mask(canvas : Luster::Image, alpha_threshold : UInt8) : CrImage::Gray
+        w = canvas.width
+        h = canvas.height
+        mask = CrImage::Gray.new(CrImage.rect(0, 0, w, h))
+        src_pix = canvas.pixels
+        dst_pix = mask.pix
+        total = w * h
+        i = 0
+        while i < total
+          alpha_u8 = Luster::Codec::Binary.float_to_u8(src_pix[i * 4 + 3])
+          dst_pix[i] = alpha_u8 >= alpha_threshold ? 255_u8 : 0_u8
+          i += 1
+        end
+        mask
       end
 
       private def self.crop_image_rect(img : Luster::Image, rect : Rect) : Luster::Image
@@ -1303,6 +1565,72 @@ module Strata
           safe_name = entry_name.tr("/\\", "_")
           File.expand_path(File.join(output_dir, "#{safe_name}#{ext}"))
         end
+      end
+
+      private def self.with_pack_cache(
+        options : PackOptions,
+        input_files : Array(String),
+        extra_sig : String,
+        & : -> PackResult
+      ) : PackResult
+        cache_dir = options.cache_dir
+        return yield unless cache_dir
+
+        sig = compute_pack_signature(options, input_files, extra_sig)
+        if cached_entry = BuildCache.lookup_pack(cache_dir, options.output_dir, options.name, sig, PackResult)
+          return cached_entry.result.with_cached(true)
+        end
+
+        result = yield
+        outputs = collect_pack_output_hashes(result)
+        BuildCache.store_pack(
+          cache_dir,
+          options.output_dir,
+          options.name,
+          BuildCache::PackEntry(PackResult).new(
+            signature: sig,
+            outputs: outputs,
+            result: result
+          )
+        )
+        result
+      end
+
+      private def self.compute_pack_signature(
+        options : PackOptions,
+        input_files : Array(String),
+        extra_sig : String,
+      ) : String
+        digest = Digest::SHA256.new
+        digest.update("strata-pack-v1:#{Strata::VERSION}\n")
+        digest.update("#{options.options_signature}\n")
+        digest.update("#{extra_sig}\n")
+        input_files.sort.each do |path|
+          abs = File.expand_path(path)
+          digest.update("#{abs}:#{BuildCache.file_sha256(abs)}\n")
+        end
+        digest.final.hexstring
+      end
+
+      private def self.collect_pack_output_hashes(result : PackResult) : Hash(String, String)
+        outputs = {} of String => String
+        [
+          result.page_paths,
+          result.companion_paths,
+          result.mask_paths,
+          result.debug_paths,
+          result.resource_paths,
+        ].each do |group|
+          group.each do |path|
+            abs = File.expand_path(path)
+            outputs[abs] = BuildCache.file_sha256(abs) if File.file?(abs)
+          end
+        end
+        if man_path = result.manifest_path
+          abs = File.expand_path(man_path)
+          outputs[abs] = BuildCache.file_sha256(abs) if File.file?(abs)
+        end
+        outputs
       end
     end
   end
