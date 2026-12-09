@@ -199,4 +199,94 @@ describe "Strata Grid TileSet & Godot 4 TileSetEmitter" do
       File.read(ts_path).should contain("0:0/0/physics_layer_0/polygon_0/points = PackedVector2Array(-4, -4, 4, -4, 4, 4, -4, 4)")
     end
   end
+
+  it "packs .aseprite tiles inside pack_directory and avoids overwriting prefixed TileSet .tres keys" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "ase_tiles")
+      out_dir = File.join(dir, "out")
+      FileUtils.mkdir_p(src_dir)
+
+      # Create minimal valid 4x4 RGBA .aseprite tile
+      cel_io = IO::Memory.new
+      cel_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      cel_io.write_bytes(0_i16, IO::ByteFormat::LittleEndian)
+      cel_io.write_bytes(0_i16, IO::ByteFormat::LittleEndian)
+      cel_io.write_byte(255_u8)
+      cel_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      cel_io.write_bytes(0_i16, IO::ByteFormat::LittleEndian)
+      cel_io.write(Bytes.new(5, 0_u8))
+      cel_io.write_bytes(4_u16, IO::ByteFormat::LittleEndian)
+      cel_io.write_bytes(4_u16, IO::ByteFormat::LittleEndian)
+      16.times do
+        cel_io.write_byte(20_u8)
+        cel_io.write_byte(220_u8)
+        cel_io.write_byte(40_u8)
+        cel_io.write_byte(255_u8)
+      end
+      cel_payload = cel_io.to_slice
+
+      layer_io = IO::Memory.new
+      layer_io.write_bytes(1_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_byte(255_u8)
+      layer_io.write(Bytes.new(3, 0_u8))
+      layer_io.write_bytes(1_u16, IO::ByteFormat::LittleEndian)
+      layer_io.write_byte('t'.ord.to_u8)
+      layer_payload = layer_io.to_slice
+
+      fsize = 16 + (6 + layer_payload.size) + (6 + cel_payload.size)
+      fio = IO::Memory.new
+      fio.write_bytes((128 + fsize).to_u32, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(0xA5E0_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(1_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(4_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(4_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(32_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(3_u32, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(100_u16, IO::ByteFormat::LittleEndian)
+      fio.write(Bytes.new(108, 0_u8))
+      fio.write_bytes(fsize.to_u32, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(0xF1FA_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(2_u16, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(100_u16, IO::ByteFormat::LittleEndian)
+      fio.write(Bytes.new(2, 0_u8))
+      fio.write_bytes(2_u32, IO::ByteFormat::LittleEndian)
+      fio.write_bytes((6 + layer_payload.size).to_u32, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(0x2004_u16, IO::ByteFormat::LittleEndian)
+      fio.write(layer_payload)
+      fio.write_bytes((6 + cel_payload.size).to_u32, IO::ByteFormat::LittleEndian)
+      fio.write_bytes(0x2005_u16, IO::ByteFormat::LittleEndian)
+      fio.write(cel_payload)
+      File.write(File.join(src_dir, "grass.aseprite"), fio.to_slice)
+
+      Luster.write(File.join(src_dir, "stone.png"), make_sprite_with_border(4, 4, 0, 0.5_f32, 0.5_f32, 0.5_f32))
+      res = Strata::Atlas::TileSet.pack_directory(
+        src_dir,
+        Strata::Atlas::TileSetOptions.new(output_dir: out_dir, name: "mixed", extrude: 1, bleed: false)
+      )
+      res.manifest.tiles.size.should eq(2)
+      res.manifest.tiles.map(&.name).should eq(["grass", "stone"])
+
+      # TileSetEmitter preserves hypothetical prefixed keys like margins_custom
+      existing = <<-TRES
+        [gd_resource type="TileSetAtlasSource" load_steps=2 format=3]
+
+        [ext_resource type="Texture2D" path="res://old.png" id="1_atlas"]
+
+        [resource]
+        texture = ExtResource("1_atlas")
+        margins = Vector2i(1, 1)
+        margins_custom = 42
+        texture_region_size = Vector2i(4, 4)
+        0:0/0 = 0
+        TRES
+      merged = Strata::Godot::TileSetEmitter.merge_atlas_source(existing, "res://new.png", 4, 4, [{0, 0}], margins: 2, separation: 4)
+      merged.should contain("margins = Vector2i(2, 2)")
+      merged.should contain("margins_custom = 42")
+    end
+  end
 end

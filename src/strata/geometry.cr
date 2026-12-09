@@ -120,6 +120,10 @@ module Strata
     getter? trimmed : Bool
     getter? rotated : Bool = false
     getter alias_of : String? = nil
+    getter pivot_x : Int32? = nil
+    getter pivot_y : Int32? = nil
+    getter user_data : String? = nil
+    getter polygon : Array({Float64, Float64})? = nil
 
     def initialize(
       @name : String,
@@ -132,6 +136,10 @@ module Strata
       @trimmed : Bool = false,
       @rotated : Bool = false,
       @alias_of : String? = nil,
+      @pivot_x : Int32? = nil,
+      @pivot_y : Int32? = nil,
+      @user_data : String? = nil,
+      @polygon : Array({Float64, Float64})? = nil,
     )
       placed_w = @rotated ? @region.h : @region.w
       placed_h = @rotated ? @region.w : @region.h

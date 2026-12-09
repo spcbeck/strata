@@ -14,14 +14,16 @@ module Strata
       EXTENSIONS   = Set{".ase", ".aseprite"}
       HEADER_BYTES = 128
 
-      CHUNK_OLD_PALETTE_8 = 0x0004_u16
-      CHUNK_OLD_PALETTE_6 = 0x0011_u16
-      CHUNK_LAYER         = 0x2004_u16
-      CHUNK_CEL           = 0x2005_u16
-      CHUNK_TAGS          = 0x2018_u16
-      CHUNK_PALETTE       = 0x2019_u16
-      CHUNK_SLICE         = 0x2022_u16
-      CHUNK_TILESET       = 0x2023_u16
+      CHUNK_OLD_PALETTE_8  = 0x0004_u16
+      CHUNK_OLD_PALETTE_6  = 0x0011_u16
+      CHUNK_LAYER          = 0x2004_u16
+      CHUNK_CEL            = 0x2005_u16
+      CHUNK_EXTERNAL_FILES = 0x2008_u16
+      CHUNK_TAGS           = 0x2018_u16
+      CHUNK_PALETTE        = 0x2019_u16
+      CHUNK_USER_DATA      = 0x2020_u16
+      CHUNK_SLICE          = 0x2022_u16
+      CHUNK_TILESET        = 0x2023_u16
 
       def self.aseprite_file?(path : String) : Bool
         EXTENSIONS.includes?(File.extname(path).downcase)
@@ -100,6 +102,7 @@ module Strata
         @[JSON::Field(key: "reference")]
         getter? reference : Bool
         getter tileset_index : UInt32?
+        getter user_data : String? = nil
 
         def initialize(
           @index : Int32,
@@ -115,6 +118,7 @@ module Strata
           @background : Bool = false,
           @reference : Bool = false,
           @tileset_index : UInt32? = nil,
+          @user_data : String? = nil,
         )
         end
       end
@@ -127,6 +131,7 @@ module Strata
         getter to_frame : Int32
         getter direction : LoopDirection
         getter repeat : Int32
+        getter user_data : String? = nil
 
         def initialize(
           @name : String,
@@ -134,7 +139,12 @@ module Strata
           @to_frame : Int32,
           @direction : LoopDirection = LoopDirection::Forward,
           @repeat : Int32 = 0,
+          @user_data : String? = nil,
         )
+        end
+
+        def with_user_data(text : String?) : Tag
+          Tag.new(@name, @from_frame, @to_frame, @direction, @repeat, user_data: text)
         end
 
         def loop? : Bool
@@ -203,13 +213,19 @@ module Strata
         @[JSON::Field(key: "has_pivot")]
         getter? has_pivot : Bool
         getter keys : Array(SliceKey)
+        getter user_data : String? = nil
 
         def initialize(
           @name : String,
           @nine_patch : Bool,
           @has_pivot : Bool,
           @keys : Array(SliceKey),
+          @user_data : String? = nil,
         )
+        end
+
+        def with_user_data(text : String?) : Slice
+          Slice.new(@name, @nine_patch, @has_pivot, @keys, user_data: text)
         end
 
         def primary_key : SliceKey?
@@ -456,7 +472,8 @@ module Strata
         blend_mode : BlendMode,
         opacity : UInt8,
         name : String,
-        tileset_index : UInt32?
+        tileset_index : UInt32?,
+        user_data : String? = nil
 
       private record RawCel,
         layer_index : Int32,
@@ -480,7 +497,10 @@ module Strata
 
       private record ParsedTileset,
         info : TilesetInfo,
-        pixel_bytes : Bytes
+        pixel_bytes : Bytes,
+        pixel_depth : ColorDepth,
+        external_file_id : UInt32? = nil,
+        external_tileset_id : UInt32? = nil
 
       private record ParsedData,
         width : Int32,
@@ -490,10 +510,11 @@ module Strata
         layers : Array(Layer),
         frame_durations : Array(Int32),
         frame_cels : Array(Array(RawCel)),
+        frame_palettes : Array(::Slice(UInt8)),
         tags : Array(Tag),
         slices : Array(Slice),
         tilesets : Array(ParsedTileset),
-        palette : ::Slice(UInt8)
+        external_files : Hash(UInt32, String)
 
       private struct ByteCursor
         getter pos : Int32
@@ -595,8 +616,33 @@ module Strata
         include_hidden : Bool = false,
       ) : Document
         raise ValidationError.new("Aseprite file not found: #{path}") unless File.file?(path)
+        abs_path = File.expand_path(path)
+        visited = Set{abs_path}
+        read_internal(
+          abs_path,
+          only_layers: only_layers,
+          exclude_layers: exclude_layers,
+          include_hidden: include_hidden,
+          visited: visited
+        )
+      end
+
+      protected def self.read_internal(
+        path : String,
+        only_layers : Array(String)? = nil,
+        exclude_layers : Array(String)? = nil,
+        include_hidden : Bool = false,
+        visited : Set(String) = Set(String).new,
+      ) : Document
         bytes = File.read(path).to_slice
-        decode(bytes, only_layers: only_layers, exclude_layers: exclude_layers, include_hidden: include_hidden)
+        decode_internal(
+          bytes,
+          only_layers: only_layers,
+          exclude_layers: exclude_layers,
+          include_hidden: include_hidden,
+          base_dir: File.dirname(path),
+          visited: visited
+        )
       rescue ex : File::Error
         raise Error.new("Cannot read '#{path}': #{ex.message}")
       end
@@ -607,11 +653,31 @@ module Strata
         exclude_layers : Array(String)? = nil,
         include_hidden : Bool = false,
       ) : Document
+        decode_internal(
+          bytes,
+          only_layers: only_layers,
+          exclude_layers: exclude_layers,
+          include_hidden: include_hidden,
+          base_dir: nil,
+          visited: Set(String).new
+        )
+      end
+
+      private def self.decode_internal(
+        bytes : Bytes,
+        only_layers : Array(String)?,
+        exclude_layers : Array(String)?,
+        include_hidden : Bool,
+        base_dir : String?,
+        visited : Set(String),
+      ) : Document
         parsed = parse_binary(bytes, decode_pixels: true)
+        if dir = base_dir
+          parsed = resolve_external_tilesets(parsed, dir, visited)
+        end
         tilesets = decode_tilesets(parsed)
         frames = composite_frames(
           parsed,
-          tilesets,
           only_layers: only_layers,
           exclude_layers: exclude_layers,
           include_hidden: include_hidden
@@ -695,9 +761,13 @@ module Strata
         raw_layers = [] of RawLayer
         frame_durations = Array(Int32).new(frame_count, default_speed > 0 ? default_speed : 100)
         frame_cels = Array(Array(RawCel)).new(frame_count) { [] of RawCel }
+        frame_palettes = Array(::Slice(UInt8)).new(frame_count)
         tags = [] of Tag
         slices = [] of Slice
         parsed_tilesets = [] of ParsedTileset
+        external_files = {} of UInt32 => String
+        last_target = :none
+        pending_tag_indices = Deque(Int32).new
 
         frame_count.times do |frame_idx|
           raise ValidationError.new("Truncated Aseprite frame #{frame_idx}") if cursor.remaining < 16
@@ -716,6 +786,7 @@ module Strata
           new_chunks = cursor.u32.to_i32
           chunk_count = new_chunks == 0 ? old_chunks : new_chunks
           frame_durations[frame_idx] = duration > 0 ? duration : (default_speed > 0 ? default_speed : 100)
+          cloned_palette_for_frame = false
 
           chunk_count.times do
             break if cursor.pos >= frame_end
@@ -730,30 +801,85 @@ module Strata
             case chunk_type
             when CHUNK_LAYER
               raw_layers << parse_layer_chunk(cursor, chunk_end, layer_opacity_valid)
+              last_target = :layer
+              pending_tag_indices.clear
             when CHUNK_CEL
               frame_cels[frame_idx] << parse_cel_chunk(cursor, chunk_end, color_depth, decode_pixels)
+              last_target = :cel
+              pending_tag_indices.clear
+            when CHUNK_EXTERNAL_FILES
+              parse_external_files_chunk(cursor, external_files)
+              last_target = :other
+              pending_tag_indices.clear
             when CHUNK_TAGS
+              start_idx = tags.size
               parse_tags_chunk(cursor, tags)
+              pending_tag_indices.clear
+              (start_idx...tags.size).each { |tag_idx| pending_tag_indices << tag_idx }
+              last_target = pending_tag_indices.empty? ? :other : :tag
             when CHUNK_PALETTE
+              if frame_idx > 0 && !cloned_palette_for_frame
+                palette = palette.dup
+                cloned_palette_for_frame = true
+              end
               has_modern_palette = true
               palette = parse_palette_chunk(cursor, palette)
+              last_target = :other
             when CHUNK_OLD_PALETTE_8
               unless has_modern_palette
+                if frame_idx > 0 && !cloned_palette_for_frame
+                  palette = palette.dup
+                  cloned_palette_for_frame = true
+                end
                 parse_old_palette_chunk(cursor, palette, six_bit: false)
               end
+              last_target = :other
             when CHUNK_OLD_PALETTE_6
               unless has_modern_palette
+                if frame_idx > 0 && !cloned_palette_for_frame
+                  palette = palette.dup
+                  cloned_palette_for_frame = true
+                end
                 parse_old_palette_chunk(cursor, palette, six_bit: true)
+              end
+              last_target = :other
+            when CHUNK_USER_DATA
+              ud_text = parse_user_data_chunk(cursor)
+              case last_target
+              when :layer
+                if !raw_layers.empty? && ud_text
+                  prev = raw_layers[-1]
+                  raw_layers[-1] = RawLayer.new(
+                    prev.flags, prev.type, prev.child_level, prev.blend_mode, prev.opacity, prev.name, prev.tileset_index, ud_text
+                  )
+                end
+                last_target = :other
+              when :tag
+                unless pending_tag_indices.empty?
+                  t_idx = pending_tag_indices.shift
+                  tags[t_idx] = tags[t_idx].with_user_data(ud_text) if ud_text
+                  last_target = :other if pending_tag_indices.empty?
+                end
+              when :slice
+                if !slices.empty? && ud_text
+                  slices[-1] = slices[-1].with_user_data(ud_text)
+                end
+                last_target = :other
               end
             when CHUNK_SLICE
               slices << parse_slice_chunk(cursor)
+              last_target = :slice
+              pending_tag_indices.clear
             when CHUNK_TILESET
               parsed_tilesets << parse_tileset_chunk(cursor, chunk_end, color_depth, decode_pixels)
+              last_target = :other
+              pending_tag_indices.clear
             end
 
             cursor.seek(chunk_end)
           end
 
+          frame_palettes << palette
           cursor.seek(frame_end)
         end
 
@@ -767,10 +893,11 @@ module Strata
           layers: layers,
           frame_durations: frame_durations,
           frame_cels: frame_cels,
+          frame_palettes: frame_palettes,
           tags: tags,
           slices: slices,
           tilesets: parsed_tilesets,
-          palette: palette
+          external_files: external_files
         )
       end
 
@@ -846,7 +973,8 @@ module Strata
             effectively_visible: eff_visible,
             background: background,
             reference: reference,
-            tileset_index: raw.tileset_index
+            tileset_index: raw.tileset_index,
+            user_data: raw.user_data
           )
 
           if raw.type.group?
@@ -1048,6 +1176,107 @@ module Strata
         Slice.new(name: name, nine_patch: nine_patch, has_pivot: has_pivot, keys: keys)
       end
 
+      private def self.parse_external_files_chunk(cursor : ByteCursor, external_files : Hash(UInt32, String)) : Nil
+        num_entries = cursor.u32.to_i32
+        cursor.skip(8)
+        num_entries.times do
+          id = cursor.u32
+          _entry_type = cursor.u8
+          cursor.skip(7)
+          filename = cursor.string
+          external_files[id] = filename
+        end
+      end
+
+      private def self.parse_user_data_chunk(cursor : ByteCursor) : String?
+        flags = cursor.u32
+        text = (flags & 0x01_u32) != 0 ? cursor.string : nil
+        cursor.skip(4) if (flags & 0x02_u32) != 0
+        text
+      end
+
+      private def self.resolve_external_tilesets(
+        parsed : ParsedData,
+        base_dir : String,
+        visited : Set(String),
+      ) : ParsedData
+        return parsed if parsed.tilesets.all?(&.info.embedded?)
+
+        resolved = parsed.tilesets.map do |raw_ts|
+          if raw_ts.info.embedded? || raw_ts.external_file_id.nil?
+            next raw_ts
+          end
+
+          ext_file_id = raw_ts.external_file_id
+          ext_rel = ext_file_id ? parsed.external_files[ext_file_id]? : nil
+          next raw_ts unless ext_rel
+
+          ext_path = File.expand_path(ext_rel, base_dir)
+          next raw_ts if !File.file?(ext_path) || visited.includes?(ext_path)
+
+          next_visited = visited.dup
+          next_visited << ext_path
+          ext_doc = read_internal(ext_path, visited: next_visited)
+          ext_ts_id = raw_ts.external_tileset_id || 0_u32
+          ext_ts = ext_doc.tilesets.find { |cand| cand.info.id == ext_ts_id } || ext_doc.tilesets.first?
+          next raw_ts if ext_ts.nil? || !ext_ts.info.embedded? || ext_ts.tiles.empty?
+
+          tw = ext_ts.info.tile_width
+          th = ext_ts.info.tile_height
+          tile_bytes = tw * th * 4
+          stacked = Bytes.new(ext_ts.tiles.size * tile_bytes, 0_u8)
+          ext_ts.tiles.each_with_index do |tile_img, idx|
+            luster_to_rgba8(tile_img, stacked[idx * tile_bytes, tile_bytes])
+          end
+
+          new_info = TilesetInfo.new(
+            id: raw_ts.info.id,
+            name: raw_ts.info.name.empty? ? ext_ts.info.name : raw_ts.info.name,
+            tile_count: ext_ts.tiles.size,
+            tile_width: tw,
+            tile_height: th,
+            base_index: raw_ts.info.base_index,
+            zero_is_empty: ext_ts.info.zero_is_empty?,
+            embedded: true
+          )
+          ParsedTileset.new(info: new_info, pixel_bytes: stacked, pixel_depth: ColorDepth::RGBA)
+        end
+
+        ParsedData.new(
+          width: parsed.width,
+          height: parsed.height,
+          color_depth: parsed.color_depth,
+          transparent_index: parsed.transparent_index,
+          layers: parsed.layers,
+          frame_durations: parsed.frame_durations,
+          frame_cels: parsed.frame_cels,
+          frame_palettes: parsed.frame_palettes,
+          tags: parsed.tags,
+          slices: parsed.slices,
+          tilesets: resolved,
+          external_files: parsed.external_files
+        )
+      end
+
+      private def self.luster_to_rgba8(image : Luster::Image, dst : Bytes) : Nil
+        pix = image.pixels
+        srgb = image.color_space.srgb?
+        count = image.width * image.height
+        i = 0
+        while i < count
+          off = i * 4
+          r_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off]) : pix[off]
+          g_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off + 1]) : pix[off + 1]
+          b_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off + 2]) : pix[off + 2]
+          a_f = pix[off + 3]
+          dst[off] = (r_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          dst[off + 1] = (g_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          dst[off + 2] = (b_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          dst[off + 3] = (a_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          i += 1
+        end
+      end
+
       private def self.parse_tileset_chunk(
         cursor : ByteCursor,
         chunk_end : Int32,
@@ -1067,8 +1296,11 @@ module Strata
         embedded = (flags & 0x02_u32) != 0
         zero_is_empty = (flags & 0x04_u32) != 0
 
-        if has_external
-          cursor.skip(8)
+        external_file_id : UInt32? = nil
+        external_tileset_id : UInt32? = nil
+        if has_external && cursor.pos + 8 <= chunk_end
+          external_file_id = cursor.u32
+          external_tileset_id = cursor.u32
         end
 
         pixel_bytes = Bytes.empty
@@ -1092,15 +1324,22 @@ module Strata
           zero_is_empty: zero_is_empty,
           embedded: embedded
         )
-        ParsedTileset.new(info: info, pixel_bytes: pixel_bytes)
+        ParsedTileset.new(
+          info: info,
+          pixel_bytes: pixel_bytes,
+          pixel_depth: color_depth,
+          external_file_id: external_file_id,
+          external_tileset_id: external_tileset_id
+        )
       end
 
       private def self.decode_tilesets(parsed : ParsedData) : Array(Tileset)
+        base_palette = parsed.frame_palettes.first? || ::Slice(UInt8).empty
         parsed.tilesets.map do |raw_ts|
           info = raw_ts.info
           tiles = if info.embedded? && !raw_ts.pixel_bytes.empty? && info.tile_width > 0 && info.tile_height > 0
                     tile_rgba_bytes = info.tile_width * info.tile_height
-                    bpp = parsed.color_depth.bytes_per_pixel
+                    bpp = raw_ts.pixel_depth.bytes_per_pixel
                     tile_raw_bytes = tile_rgba_bytes * bpp
                     Array(Luster::Image).new(info.tile_count) do |tile_idx|
                       tile_slice = raw_ts.pixel_bytes[tile_idx * tile_raw_bytes, tile_raw_bytes]
@@ -1108,8 +1347,8 @@ module Strata
                         tile_slice,
                         info.tile_width,
                         info.tile_height,
-                        parsed.color_depth,
-                        parsed.palette,
+                        raw_ts.pixel_depth,
+                        base_palette,
                         parsed.transparent_index,
                         is_background: false
                       )
@@ -1124,7 +1363,6 @@ module Strata
 
       private def self.composite_frames(
         parsed : ParsedData,
-        tilesets : Array(Tileset),
         only_layers : Array(String)?,
         exclude_layers : Array(String)?,
         include_hidden : Bool,
@@ -1132,8 +1370,8 @@ module Strata
         only_set = only_layers ? only_layers.to_set : nil
         exclude_set = exclude_layers ? exclude_layers.to_set : nil
 
-        tileset_by_id = {} of UInt32 => Tileset
-        tilesets.each_with_index do |tileset, idx|
+        tileset_by_id = {} of UInt32 => ParsedTileset
+        parsed.tilesets.each_with_index do |tileset, idx|
           tileset_by_id[tileset.info.id] = tileset
           tileset_by_id[idx.to_u32] ||= tileset
         end
@@ -1143,6 +1381,7 @@ module Strata
 
         parsed.frame_cels.each_with_index do |cels, frame_idx|
           canvas = Bytes.new(pixel_count * 4, 0_u8)
+          frame_palette = parsed.frame_palettes[frame_idx]
 
           sorted_cels = cels.sort_by do |cel|
             {cel.layer_index + cel.z_index, cel.z_index, cel.layer_index}
@@ -1171,6 +1410,9 @@ module Strata
                   parsed.height,
                   resolved,
                   tileset,
+                  tileset.pixel_depth,
+                  frame_palette,
+                  parsed.transparent_index,
                   layer.blend_mode,
                   combined_opacity
                 )
@@ -1181,7 +1423,7 @@ module Strata
                 resolved.width,
                 resolved.height,
                 parsed.color_depth,
-                parsed.palette,
+                frame_palette,
                 parsed.transparent_index,
                 is_background: layer.background?
               )
@@ -1263,11 +1505,13 @@ module Strata
         is_background : Bool,
       ) : Bytes
         count = width * height
+        return src[0, count * 4] if color_depth.rgba?
+
         rgba = Bytes.new(count * 4, 0_u8)
 
         case color_depth
         in .rgba?
-          src[0, count * 4].copy_to(rgba)
+          # Returned above without allocation.
         in .grayscale?
           idx = 0
           while idx < count
@@ -1310,17 +1554,23 @@ module Strata
         canvas_w : Int32,
         canvas_h : Int32,
         cel : RawCel,
-        tileset : Tileset,
+        tileset : ParsedTileset,
+        color_depth : ColorDepth,
+        palette : ::Slice(UInt8),
+        transparent_index : UInt8,
         blend_mode : BlendMode,
         opacity : UInt8,
       ) : Nil
-        return if tileset.tiles.empty?
-        tw = tileset.info.tile_width
-        th = tileset.info.tile_height
+        info = tileset.info
+        return if tileset.pixel_bytes.empty? || !info.embedded?
+        tw = info.tile_width
+        th = info.tile_height
         return if tw <= 0 || th <= 0
 
+        bpp = color_depth.bytes_per_pixel
+        tile_raw_bytes = tw * th * bpp
         stride_bytes = cel.bits_per_tile // 8
-        tile_rgba_buf = Bytes.new(tw * th * 4, 0_u8)
+        flipped_buf : Bytes? = nil
 
         cel.tilemap_h.times do |tile_y|
           cel.tilemap_w.times do |tile_x|
@@ -1333,41 +1583,57 @@ module Strata
                       end
 
             tile_id = (raw_val & cel.mask_id).to_i32
-            next if tileset.info.zero_is_empty? && tile_id == 0
-            next if tile_id < 0 || tile_id >= tileset.tiles.size
+            next if info.zero_is_empty? && tile_id == 0
+            next if tile_id < 0 || tile_id >= info.tile_count
+
+            tile_slice = tileset.pixel_bytes[tile_id * tile_raw_bytes, tile_raw_bytes]
+            tile_rgba = decode_pixels_to_rgba8(
+              tile_slice,
+              tw,
+              th,
+              color_depth,
+              palette,
+              transparent_index,
+              is_background: false
+            )
 
             flip_x = (raw_val & cel.mask_x_flip) != 0_u32
             flip_y = (raw_val & cel.mask_y_flip) != 0_u32
             flip_d = (raw_val & cel.mask_diag_flip) != 0_u32
 
-            tile_img = tileset.tiles[tile_id]
-            tile_pix = tile_img.pixels
-            y = 0
-            while y < th
-              x = 0
-              while x < tw
-                sx = flip_d ? y : x
-                sy = flip_d ? x : y
-                sx = tw - 1 - sx if flip_x
-                sy = th - 1 - sy if flip_y
-                if sx >= 0 && sx < tw && sy >= 0 && sy < th
-                  p_off = (sy * tw + sx) * 4
-                  d_off = (y * tw + x) * 4
-                  tile_rgba_buf[d_off] = linear_to_srgb_u8(tile_pix[p_off])
-                  tile_rgba_buf[d_off + 1] = linear_to_srgb_u8(tile_pix[p_off + 1])
-                  tile_rgba_buf[d_off + 2] = linear_to_srgb_u8(tile_pix[p_off + 2])
-                  tile_rgba_buf[d_off + 3] = (tile_pix[p_off + 3].clamp(0.0_f32, 1.0_f32) * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
-                end
-                x += 1
-              end
-              y += 1
-            end
+            src_buf = if !flip_x && !flip_y && !flip_d
+                        tile_rgba
+                      else
+                        buf = flipped_buf ||= Bytes.new(tw * th * 4, 0_u8)
+                        buf.fill(0_u8)
+                        y = 0
+                        while y < th
+                          x = 0
+                          while x < tw
+                            sx = flip_d ? y : x
+                            sy = flip_d ? x : y
+                            sx = tw - 1 - sx if flip_x
+                            sy = th - 1 - sy if flip_y
+                            if sx >= 0 && sx < tw && sy >= 0 && sy < th
+                              p_off = (sy * tw + sx) * 4
+                              d_off = (y * tw + x) * 4
+                              buf[d_off] = tile_rgba[p_off]
+                              buf[d_off + 1] = tile_rgba[p_off + 1]
+                              buf[d_off + 2] = tile_rgba[p_off + 2]
+                              buf[d_off + 3] = tile_rgba[p_off + 3]
+                            end
+                            x += 1
+                          end
+                          y += 1
+                        end
+                        buf
+                      end
 
             composite_rgba_buffer(
               canvas,
               canvas_w,
               canvas_h,
-              tile_rgba_buf,
+              src_buf,
               cel.x + tile_x * tw,
               cel.y + tile_y * th,
               tw,
@@ -1398,6 +1664,7 @@ module Strata
         return if x0 >= x1 || y0 >= y1
 
         op_f = opacity.to_f64 / 255.0
+        normal_blend = blend_mode.normal?
         y = y0
         while y < y1
           sy = y - y_off
@@ -1408,26 +1675,48 @@ module Strata
             sa_raw = src[soff + 3]
             if sa_raw > 0_u8
               sa = (sa_raw.to_f64 / 255.0) * op_f
-              sr = src[soff].to_f64 / 255.0
-              sg = src[soff + 1].to_f64 / 255.0
-              sb = src[soff + 2].to_f64 / 255.0
-
               doff = (y * canvas_w + x) * 4
               da = canvas[doff + 3].to_f64 / 255.0
 
-              if da == 0.0 || (blend_mode.normal? && sa >= 1.0)
+              if da == 0.0 || (normal_blend && sa >= 1.0)
                 canvas[doff] = src[soff]
                 canvas[doff + 1] = src[soff + 1]
                 canvas[doff + 2] = src[soff + 2]
                 canvas[doff + 3] = (sa * 255.0).round.clamp(0.0, 255.0).to_u8
+              elsif normal_blend
+                sr = src[soff].to_f64 / 255.0
+                sg = src[soff + 1].to_f64 / 255.0
+                sb = src[soff + 2].to_f64 / 255.0
+                out_a = sa + da * (1.0 - sa)
+                if out_a > 1e-6
+                  inv_a = 1.0 / out_a
+                  da_inv_sa = da * (1.0 - sa)
+                  out_r = (sa * sr + da_inv_sa * (canvas[doff].to_f64 / 255.0)) * inv_a
+                  out_g = (sa * sg + da_inv_sa * (canvas[doff + 1].to_f64 / 255.0)) * inv_a
+                  out_b = (sa * sb + da_inv_sa * (canvas[doff + 2].to_f64 / 255.0)) * inv_a
+
+                  canvas[doff] = (out_r * 255.0).round.clamp(0.0, 255.0).to_u8
+                  canvas[doff + 1] = (out_g * 255.0).round.clamp(0.0, 255.0).to_u8
+                  canvas[doff + 2] = (out_b * 255.0).round.clamp(0.0, 255.0).to_u8
+                  canvas[doff + 3] = (out_a * 255.0).round.clamp(0.0, 255.0).to_u8
+                end
               else
+                sr = src[soff].to_f64 / 255.0
+                sg = src[soff + 1].to_f64 / 255.0
+                sb = src[soff + 2].to_f64 / 255.0
                 dr = canvas[doff].to_f64 / 255.0
                 dg = canvas[doff + 1].to_f64 / 255.0
                 db = canvas[doff + 2].to_f64 / 255.0
 
-                br = blend_channel(blend_mode, dr, sr)
-                bg = blend_channel(blend_mode, dg, sg)
-                bb = blend_channel(blend_mode, db, sb)
+                br, bg, bb = if blend_mode.hue? || blend_mode.saturation? || blend_mode.color? || blend_mode.luminosity?
+                               blend_hsl_rgb(blend_mode, dr, dg, db, sr, sg, sb)
+                             else
+                               {
+                                 blend_channel(blend_mode, dr, sr),
+                                 blend_channel(blend_mode, dg, sg),
+                                 blend_channel(blend_mode, db, sb),
+                               }
+                             end
 
                 # Porter-Duff source-over with backdrop-blended foreground color.
                 mr = (1.0 - da) * sr + da * br
@@ -1437,9 +1726,10 @@ module Strata
                 out_a = sa + da * (1.0 - sa)
                 if out_a > 1e-6
                   inv_a = 1.0 / out_a
-                  out_r = (sa * mr + da * (1.0 - sa) * dr) * inv_a
-                  out_g = (sa * mg + da * (1.0 - sa) * dg) * inv_a
-                  out_b = (sa * mb + da * (1.0 - sa) * db) * inv_a
+                  da_inv_sa = da * (1.0 - sa)
+                  out_r = (sa * mr + da_inv_sa * dr) * inv_a
+                  out_g = (sa * mg + da_inv_sa * dg) * inv_a
+                  out_b = (sa * mb + da_inv_sa * db) * inv_a
 
                   canvas[doff] = (out_r * 255.0).round.clamp(0.0, 255.0).to_u8
                   canvas[doff + 1] = (out_g * 255.0).round.clamp(0.0, 255.0).to_u8
@@ -1506,6 +1796,72 @@ module Strata
         end
       end
 
+      private def self.blend_hsl_rgb(
+        mode : BlendMode,
+        dr : Float64, dg : Float64, db : Float64,
+        sr : Float64, sg : Float64, sb : Float64,
+      ) : {Float64, Float64, Float64}
+        case mode
+        when .hue?
+          set_lum(*set_sat(sr, sg, sb, rgb_sat(dr, dg, db)), rgb_lum(dr, dg, db))
+        when .saturation?
+          set_lum(*set_sat(dr, dg, db, rgb_sat(sr, sg, sb)), rgb_lum(dr, dg, db))
+        when .color?
+          set_lum(sr, sg, sb, rgb_lum(dr, dg, db))
+        when .luminosity?
+          set_lum(dr, dg, db, rgb_lum(sr, sg, sb))
+        else
+          {sr, sg, sb}
+        end
+      end
+
+      private def self.rgb_lum(r : Float64, g : Float64, b : Float64) : Float64
+        0.3 * r + 0.59 * g + 0.11 * b
+      end
+
+      private def self.rgb_sat(r : Float64, g : Float64, b : Float64) : Float64
+        Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b))
+      end
+
+      private def self.clip_color(r : Float64, g : Float64, b : Float64) : {Float64, Float64, Float64}
+        l = rgb_lum(r, g, b)
+        n = Math.min(r, Math.min(g, b))
+        x = Math.max(r, Math.max(g, b))
+        if n < 0.0 && (l - n) > 1e-9
+          f = l / (l - n)
+          r = l + (r - l) * f
+          g = l + (g - l) * f
+          b = l + (b - l) * f
+        end
+        if x > 1.0 && (x - l) > 1e-9
+          f = (1.0 - l) / (x - l)
+          r = l + (r - l) * f
+          g = l + (g - l) * f
+          b = l + (b - l) * f
+        end
+        {r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)}
+      end
+
+      private def self.set_lum(r : Float64, g : Float64, b : Float64, l : Float64) : {Float64, Float64, Float64}
+        d = l - rgb_lum(r, g, b)
+        clip_color(r + d, g + d, b + d)
+      end
+
+      private def self.set_sat(r : Float64, g : Float64, b : Float64, s : Float64) : {Float64, Float64, Float64}
+        vals = [r, g, b]
+        order = [0, 1, 2].sort_by! { |idx| vals[idx] }
+        min_i, mid_i, max_i = order[0], order[1], order[2]
+        if vals[max_i] > vals[min_i]
+          vals[mid_i] = ((vals[mid_i] - vals[min_i]) * s) / (vals[max_i] - vals[min_i])
+          vals[max_i] = s
+        else
+          vals[mid_i] = 0.0
+          vals[max_i] = 0.0
+        end
+        vals[min_i] = 0.0
+        {vals[0], vals[1], vals[2]}
+      end
+
       private def self.rgba8_to_luster(rgba : Bytes, width : Int32, height : Int32) : Luster::Image
         img = Luster::Image.new(width, height, Luster::ColorSpace::SRGB)
         pix = img.pixels
@@ -1521,11 +1877,6 @@ module Strata
           i += 1
         end
         img
-      end
-
-      private def self.linear_to_srgb_u8(val : Float32) : UInt8
-        srgb = Luster::ColorSpace.linear_to_srgb(val)
-        (srgb * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
       end
 
       private def self.checked_pixel_bytes(w : Int32 | Int64, h : Int32 | Int64, bpp : Int32) : Int32

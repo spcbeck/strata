@@ -752,4 +752,200 @@ describe "Strata 2D transforms, MaxRects packer, and Godot 4 emitters" do
       File.file?(File.join(out_dir, "ui_1.png.import")).should be_false
     end
   end
+
+  it "quantizes PNGs via exact palette and Median-Cut + Floyd-Steinberg with valid PLTE/tRNS and WebP quality" do
+    with_temp_dir do |dir|
+      # 1. Exact <= 256 color image (preserving crisp pixel art colors & transparency)
+      exact_img = Luster::Image.new(16, 16, Luster::ColorSpace::SRGB)
+      16.times do |y|
+        16.times do |x|
+          if x < 4 && y < 4
+            exact_img.set_pixel(x, y, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+          elsif (x + y).even?
+            exact_img.set_pixel(x, y, 1.0_f32, 0.1_f32, 0.1_f32, 1.0_f32)
+          else
+            exact_img.set_pixel(x, y, 0.1_f32, 0.3_f32, 1.0_f32, 0.6_f32)
+          end
+        end
+      end
+
+      exact_in = File.join(dir, "exact.png")
+      exact_out = File.join(dir, "exact_q.png")
+      Luster.write(exact_in, exact_img)
+      Strata::Cooker.cook_file(
+        exact_in,
+        exact_out,
+        Strata::CookOptions.new(quantize_colors: 16, dither: false)
+      )
+
+      File.file?(exact_out).should be_true
+      exact_raw = File.read(exact_out).to_slice
+      # IHDR color type at offset 25 is 3 (Indexed-color PLTE)
+      exact_raw[25].should eq(3_u8)
+      roundtrip_exact = Luster.read(exact_out, color_space: Luster::ColorSpace::SRGB)
+      roundtrip_exact.pixel(0, 0)[3].should be_close(0.0_f32, 0.02_f32)
+      roundtrip_exact.pixel(8, 8)[0].should be_close(1.0_f32, 0.02_f32)
+      roundtrip_exact.pixel(8, 9)[3].should be_close(0.6_f32, 0.02_f32)
+
+      # 2. High-entropy multi-color texture quantized to 16 colors with Floyd-Steinberg
+      grad = Luster::Image.new(64, 64, Luster::ColorSpace::SRGB)
+      64.times do |y|
+        64.times do |x|
+          grad.set_pixel(
+            x,
+            y,
+            ((x * 37 ^ y * 53) & 0xFF) / 255.0_f32,
+            ((x * 71 + y * 29) & 0xFF) / 255.0_f32,
+            ((x * 13 ^ y * 97) & 0xFF) / 255.0_f32,
+            1.0_f32
+          )
+        end
+      end
+      grad_in = File.join(dir, "grad.png")
+      grad_rgb = File.join(dir, "grad_rgb.png")
+      grad_q = File.join(dir, "grad_q16.png")
+      Luster.write(grad_in, grad)
+      Strata::Cooker.cook_file(grad_in, grad_rgb, Strata::CookOptions.new)
+      Strata::Cooker.cook_file(grad_in, grad_q, Strata::CookOptions.new(quantize_colors: 16, dither: true))
+
+      File.read(grad_q).to_slice[25].should eq(3_u8)
+      File.size(grad_q).should be < File.size(grad_rgb)
+      Luster.read(grad_q, color_space: Luster::ColorSpace::SRGB).width.should eq(64)
+    end
+  end
+
+  it "computes tight enclosing convex polygon hulls and emits Polygon2D .tscn resources" do
+    with_temp_dir do |dir|
+      # 32x32 diamond (covers 50% of bounding box) inside a 32x32 transparent canvas
+      diamond = Luster::Image.new(32, 32, Luster::ColorSpace::SRGB)
+      32.times do |y|
+        32.times do |x|
+          dx = (x - 15.5).abs
+          dy = (y - 15.5).abs
+          if dx + dy <= 14.0
+            diamond.set_pixel(x, y, 0.2_f32, 0.8_f32, 1.0_f32, 1.0_f32)
+          end
+        end
+      end
+
+      hull = Strata::Transforms::Polygon.compute_hull(diamond, max_vertices: 6)
+      hull.vertices.size.should be >= 3
+      hull.vertices.size.should be <= 6
+      hull.saved_overdraw_ratio.should be > 0.2
+
+      res_root = File.join(dir, "proj")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(out_dir)
+
+      res = Strata::Atlas::Packer.pack(
+        [{"gem", diamond}],
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          name: "fx",
+          res_root: res_root,
+          emit_godot_polygon_mesh: true,
+          polygon_max_vertices: 6,
+          pivots: {"gem" => {16, 16}},
+          user_data: {"gem" => "{\"role\":\"pickup\"}"},
+          trim: false,
+          bleed: false
+        )
+      )
+
+      entry = res.manifest.sprites[0]
+      entry.pivot_x.should eq(16)
+      entry.pivot_y.should eq(16)
+      entry.user_data.should eq("{\"role\":\"pickup\"}")
+      verts = entry.polygon
+      verts.should_not be_nil
+      if polygon_verts = verts
+        polygon_verts.size.should be <= 6
+      end
+
+      tscn_path = File.join(out_dir, "gem_polygon.tscn")
+      File.file?(tscn_path).should be_true
+      tscn_body = File.read(tscn_path)
+      tscn_body.should contain("type=\"Polygon2D\"")
+      tscn_body.should contain("PackedVector2Array(")
+      tscn_body.should contain("res://atlases/fx_0.png")
+    end
+  end
+
+  it "co-packs companion normal/specular maps, emits CanvasTexture .tres, and skips quantization on normal maps" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "src")
+      res_root = File.join(dir, "proj")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(src_dir)
+      FileUtils.mkdir_p(out_dir)
+
+      # Diffuse hero padded inside 24x24 (center 8x8 solid red)
+      diff = make_sprite_with_border(24, 24, 8, 1.0_f32, 0.2_f32, 0.1_f32)
+      # Normal map matching 24x24 with distinct vector values in the center vs left border
+      norm = Luster::Image.new(24, 24, Luster::ColorSpace::SRGB)
+      spec = Luster::Image.new(24, 24, Luster::ColorSpace::SRGB)
+      24.times do |y|
+        24.times do |x|
+          if x >= 8 && x < 16 && y >= 8 && y < 16
+            norm.set_pixel(x, y, 0.5_f32, 0.75_f32, 1.0_f32, 1.0_f32)
+            spec.set_pixel(x, y, 0.9_f32, 0.9_f32, 0.9_f32, 1.0_f32)
+          else
+            norm.set_pixel(x, y, 0.1_f32, 0.1_f32, 0.5_f32, 1.0_f32)
+          end
+        end
+      end
+
+      Luster.write(File.join(src_dir, "hero.png"), diff)
+      Luster.write(File.join(src_dir, "hero_n.png"), norm)
+      Luster.write(File.join(src_dir, "hero_s.png"), spec)
+
+      res = Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          name: "chars",
+          res_root: res_root,
+          padding: 0,
+          extrude: 0,
+          trim: true,
+          bleed: false,
+          quantize_colors: 8,
+          companion_suffixes: ["_n", "_s"],
+          emit_godot_atlas: true,
+          emit_godot_canvas_texture: true
+        )
+      )
+
+      res.manifest.sprites.size.should eq(1)
+      res.manifest.pages[0].companions.should eq({"_n" => "chars_0_n.png", "_s" => "chars_0_s.png"})
+      norm_page = File.join(out_dir, "chars_0_n.png")
+      spec_page = File.join(out_dir, "chars_0_s.png")
+      File.file?(norm_page).should be_true
+      File.file?(spec_page).should be_true
+
+      # Diffuse and specular are indexed PNG (type 3), while normal map remains RGBA (type 6, never quantized)
+      File.read(res.page_paths[0]).to_slice[25].should eq(3_u8)
+      File.read(spec_page).to_slice[25].should eq(3_u8)
+      File.read(norm_page).to_slice[25].should_not eq(3_u8)
+
+      # Trimmed region aligns normal map crop cleanly with center normal vector
+      norm_img = Luster.read(norm_page, color_space: Luster::ColorSpace::SRGB)
+      reg = res.manifest.sprites[0].region
+      reg.w.should eq(8)
+      reg.h.should eq(8)
+      norm_img.pixel(reg.x, reg.y)[1].should be_close(0.75_f32, 0.02_f32)
+
+      canvas_tres = File.join(out_dir, "chars_0_canvas.tres")
+      File.file?(canvas_tres).should be_true
+      canvas_body = File.read(canvas_tres)
+      canvas_body.should contain("type=\"CanvasTexture\"")
+      canvas_body.should contain("diffuse_texture = ExtResource(\"1_diffuse\")")
+      canvas_body.should contain("normal_texture = ExtResource(\"2_normal\")")
+      canvas_body.should contain("specular_texture = ExtResource(\"3_specular\")")
+
+      hero_tres = File.join(out_dir, "hero.tres")
+      File.file?(hero_tres).should be_true
+      File.read(hero_tres).should contain("res://atlases/chars_0_canvas.tres")
+    end
+  end
 end

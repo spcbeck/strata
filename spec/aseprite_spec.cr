@@ -249,6 +249,53 @@ private class AsepriteBuilder
     make_chunk(0x2023_u16, io.to_slice)
   end
 
+  def self.external_files_chunk(entries : Array({UInt32, UInt8, String})) : Bytes
+    io = IO::Memory.new
+    io.write_bytes(entries.size.to_u32, IO::ByteFormat::LittleEndian)
+    io.write(Bytes.new(8, 0_u8))
+    entries.each do |(id, entry_type, filename)|
+      io.write_bytes(id, IO::ByteFormat::LittleEndian)
+      io.write_byte(entry_type)
+      io.write(Bytes.new(7, 0_u8))
+      write_string(io, filename)
+    end
+    make_chunk(0x2008_u16, io.to_slice)
+  end
+
+  def self.external_tileset_chunk(
+    id : UInt32,
+    name : String,
+    num_tiles : Int32,
+    tile_w : Int32,
+    tile_h : Int32,
+    ext_file_id : UInt32,
+    ext_tileset_id : UInt32,
+    zero_is_empty : Bool = true,
+  ) : Bytes
+    flags = 0x01_u32
+    flags |= 0x04_u32 if zero_is_empty
+
+    io = IO::Memory.new
+    io.write_bytes(id, IO::ByteFormat::LittleEndian)
+    io.write_bytes(flags, IO::ByteFormat::LittleEndian)
+    io.write_bytes(num_tiles.to_u32, IO::ByteFormat::LittleEndian)
+    io.write_bytes(tile_w.to_u16, IO::ByteFormat::LittleEndian)
+    io.write_bytes(tile_h.to_u16, IO::ByteFormat::LittleEndian)
+    io.write_bytes(1_i16, IO::ByteFormat::LittleEndian)
+    io.write(Bytes.new(14, 0_u8))
+    write_string(io, name)
+    io.write_bytes(ext_file_id, IO::ByteFormat::LittleEndian)
+    io.write_bytes(ext_tileset_id, IO::ByteFormat::LittleEndian)
+    make_chunk(0x2023_u16, io.to_slice)
+  end
+
+  def self.user_data_chunk(text : String) : Bytes
+    io = IO::Memory.new
+    io.write_bytes(0x01_u32, IO::ByteFormat::LittleEndian)
+    write_string(io, text)
+    make_chunk(0x2020_u16, io.to_slice)
+  end
+
   def to_bytes : Bytes
     frame_blobs = @frames.map do |(duration_ms, chunks)|
       payload_bytes = chunks.sum(&.size)
@@ -636,6 +683,30 @@ describe "Strata Aseprite (.ase / .aseprite) Codec & Pipeline Integration" do
     end
   end
 
+  it "preserves per-frame palettes without mutating earlier frames" do
+    builder = AsepriteBuilder.new(1, 1, color_depth: 8, transparent_index: 0_u8)
+    f0 = builder.add_frame
+    f0 << AsepriteBuilder.palette_chunk([
+      {0_u8, 0_u8, 0_u8, 255_u8},
+      {255_u8, 0_u8, 0_u8, 255_u8},
+    ])
+    f0 << AsepriteBuilder.layer_chunk("sprite")
+    f0 << AsepriteBuilder.raw_cel_chunk(0, 0, 0, 1, 1, Bytes[1_u8])
+
+    f1 = builder.add_frame
+    f1 << AsepriteBuilder.palette_chunk([
+      {0_u8, 0_u8, 0_u8, 255_u8},
+      {0_u8, 0_u8, 255_u8, 255_u8},
+    ])
+    f1 << AsepriteBuilder.raw_cel_chunk(0, 0, 0, 1, 1, Bytes[1_u8])
+
+    doc = Strata::Codec::Aseprite.decode(builder.to_bytes)
+    doc.frames[0].image.pixel(0, 0)[0].should be_close(1.0_f32, 0.01_f32)
+    doc.frames[0].image.pixel(0, 0)[2].should be_close(0.0_f32, 0.01_f32)
+    doc.frames[1].image.pixel(0, 0)[0].should be_close(0.0_f32, 0.01_f32)
+    doc.frames[1].image.pixel(0, 0)[2].should be_close(1.0_f32, 0.01_f32)
+  end
+
   it "rejects corrupt or truncated Aseprite files with ValidationError" do
     expect_raises(Strata::ValidationError, /Invalid Aseprite/) do
       Strata::Codec::Aseprite.decode(Bytes[1_u8, 2_u8, 3_u8])
@@ -644,6 +715,126 @@ describe "Strata Aseprite (.ase / .aseprite) Codec & Pipeline Integration" do
     bad_magic = Bytes.new(128, 0_u8)
     expect_raises(Strata::ValidationError, /magic/) do
       Strata::Codec::Aseprite.decode(bad_magic)
+    end
+  end
+
+  it "parses User Data (0x2020) onto layers, tags, and slices and persists pivots + user_data into PackManifest" do
+    with_temp_dir do |dir|
+      builder = AsepriteBuilder.new(16, 16, color_depth: 32)
+      f0 = builder.add_frame(100)
+      f0 << AsepriteBuilder.layer_chunk("hull")
+      f0 << AsepriteBuilder.user_data_chunk("layer_meta")
+      f0 << AsepriteBuilder.tags_chunk([{"idle", 0, 0, 0_u8, 0}])
+      f0 << AsepriteBuilder.user_data_chunk("tag_meta")
+      f0 << AsepriteBuilder.slice_chunk("ship", 0, Strata::Rect.new(0, 0, 16, 16), pivot: {8, 12})
+      f0 << AsepriteBuilder.user_data_chunk("{\"thrust_socket\":[8,15]}")
+      f0 << AsepriteBuilder.compressed_cel_chunk(0, 0, 0, 16, 16, rgba_block(16, 16, 120_u8, 180_u8, 240_u8, 255_u8))
+
+      ase_path = File.join(dir, "ship.aseprite")
+      File.write(ase_path, builder.to_bytes)
+
+      doc = Strata::Codec::Aseprite.read(ase_path)
+      doc.layers[0].user_data.should eq("layer_meta")
+      doc.tags[0].user_data.should eq("tag_meta")
+      doc.slices[0].user_data.should eq("{\"thrust_socket\":[8,15]}")
+
+      out_dir = File.join(dir, "packed")
+      res = Strata::Atlas::Packer.pack_aseprite(
+        ase_path,
+        Strata::Atlas::PackOptions.new(output_dir: out_dir, trim: false, bleed: false)
+      )
+      entry = res.manifest.sprites[0]
+      entry.pivot_x.should eq(8)
+      entry.pivot_y.should eq(12)
+      entry.user_data.should eq("{\"thrust_socket\":[8,15]}")
+    end
+  end
+
+  it "composites Aseprite HSL blend modes (Hue, Saturation, Color, Luminosity)" do
+    # Base: saturated green (0.2, 0.8, 0.2), top layer: Color blend (14) vivid blue (0.1, 0.2, 0.9)
+    builder = AsepriteBuilder.new(1, 1, color_depth: 32)
+    f0 = builder.add_frame
+    f0 << AsepriteBuilder.layer_chunk("base", flags: 0x01_u16, blend_mode: 0_u16)
+    f0 << AsepriteBuilder.layer_chunk("tint", flags: 0x01_u16, blend_mode: 14_u16)
+    f0 << AsepriteBuilder.raw_cel_chunk(0, 0, 0, 1, 1, Bytes[51_u8, 204_u8, 51_u8, 255_u8])
+    f0 << AsepriteBuilder.raw_cel_chunk(1, 0, 0, 1, 1, Bytes[25_u8, 51_u8, 230_u8, 255_u8])
+
+    doc = Strata::Codec::Aseprite.decode(builder.to_bytes)
+    px = doc.frames[0].image.pixel(0, 0)
+    # Color blend preserves base luminance while adopting top hue/saturation (blue-dominant)
+    px[2].should be > px[0]
+    px[2].should be > px[1]
+    px[3].should be_close(1.0_f32, 0.01_f32)
+  end
+
+  it "resolves external Aseprite tilesets (0x2008 + 0x2023 flag bit 0)" do
+    with_temp_dir do |dir|
+      # Library .aseprite with embedded tileset id=7 containing 2 tiles (empty tile 0 + cyan tile 1)
+      t0 = rgba_block(4, 4, 0_u8, 0_u8, 0_u8, 0_u8)
+      t1 = rgba_block(4, 4, 40_u8, 210_u8, 230_u8, 255_u8)
+      stacked = Bytes.new(t0.size + t1.size)
+      t0.copy_to(stacked)
+      t1.copy_to(stacked + t0.size)
+
+      lib_builder = AsepriteBuilder.new(4, 4, color_depth: 32)
+      lf0 = lib_builder.add_frame
+      lf0 << AsepriteBuilder.tileset_chunk(7_u32, "shared_tiles", 2, 4, 4, stacked)
+      File.write(File.join(dir, "palette_tiles.aseprite"), lib_builder.to_bytes)
+
+      # Level .aseprite referencing external file id 1 -> "palette_tiles.aseprite", external tileset id 7
+      lvl_builder = AsepriteBuilder.new(4, 4, color_depth: 32)
+      f0 = lvl_builder.add_frame
+      f0 << AsepriteBuilder.external_files_chunk([{1_u32, 0_u8, "palette_tiles.aseprite"}])
+      f0 << AsepriteBuilder.external_tileset_chunk(0_u32, "linked", 2, 4, 4, 1_u32, 7_u32)
+      f0 << AsepriteBuilder.layer_chunk("ground", flags: 0x01_u16, layer_type: 2_u16, tileset_index: 0_u32)
+      f0 << AsepriteBuilder.tilemap_cel_chunk(0, 0, 0, 1, 1, [1_u32])
+      lvl_path = File.join(dir, "level.aseprite")
+      File.write(lvl_path, lvl_builder.to_bytes)
+
+      doc = Strata::Codec::Aseprite.read(lvl_path)
+      doc.tilesets.size.should eq(1)
+      doc.tilesets[0].info.embedded?.should be_true
+      doc.tilesets[0].tiles.size.should eq(2)
+      doc.frames[0].image.pixel(0, 0)[2].should be_close(Luster::ColorSpace.srgb_u8_to_linear(230_u8), 0.01_f32)
+    end
+  end
+
+  it "namespaces tags across multiple .aseprite files packed via pack_directory" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "ships")
+      res_root = File.join(dir, "proj")
+      out_dir = File.join(res_root, "atlases")
+      FileUtils.mkdir_p(src_dir)
+      FileUtils.mkdir_p(out_dir)
+
+      [{"fighter", 240_u8, 40_u8}, {"cruiser", 40_u8, 220_u8}].each do |(ship, r, b)|
+        builder = AsepriteBuilder.new(8, 8, color_depth: 32)
+        f0 = builder.add_frame(100)
+        f0 << AsepriteBuilder.layer_chunk("hull")
+        f0 << AsepriteBuilder.tags_chunk([{"idle", 0, 0, 0_u8, 0}, {"thrust", 1, 1, 0_u8, 0}])
+        f0 << AsepriteBuilder.compressed_cel_chunk(0, 0, 0, 8, 8, rgba_block(8, 8, r, 80_u8, b, 255_u8))
+        f1 = builder.add_frame(100)
+        f1 << AsepriteBuilder.compressed_cel_chunk(0, 0, 0, 8, 8, rgba_block(8, 8, r, 160_u8, b, 255_u8))
+        File.write(File.join(src_dir, "#{ship}.aseprite"), builder.to_bytes)
+      end
+
+      Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          name: "fleet",
+          res_root: res_root,
+          emit_godot_sprite_frames: true,
+          trim: false,
+          bleed: false
+        )
+      )
+
+      frames_tres = File.read(File.join(out_dir, "fleet_frames.tres"))
+      frames_tres.should contain("\"name\": &\"fighter/idle\"")
+      frames_tres.should contain("\"name\": &\"fighter/thrust\"")
+      frames_tres.should contain("\"name\": &\"cruiser/idle\"")
+      frames_tres.should contain("\"name\": &\"cruiser/thrust\"")
     end
   end
 end

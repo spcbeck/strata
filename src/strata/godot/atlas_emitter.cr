@@ -1,6 +1,8 @@
 require "json"
 require "luster"
 require "../geometry"
+require "../transforms/polygon"
+require "../util"
 
 module Strata
   module Godot
@@ -51,10 +53,66 @@ module Strata
         raise ValidationError.new("Failed to parse nine-slice config '#{path}': #{ex.message}")
       end
 
+      def self.emit_canvas_texture(
+        diffuse_res_path : String,
+        normal_res_path : String? = nil,
+        specular_res_path : String? = nil,
+      ) : String
+        ext_count = 1 + (normal_res_path ? 1 : 0) + (specular_res_path ? 1 : 0)
+        load_steps = 1 + ext_count
+
+        String.build do |io|
+          io << "[gd_resource type=\"CanvasTexture\" load_steps=" << load_steps << " format=3]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(diffuse_res_path) << "\" id=\"1_diffuse\"]\n"
+          if norm = normal_res_path
+            io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(norm) << "\" id=\"2_normal\"]\n"
+          end
+          if spec = specular_res_path
+            io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(spec) << "\" id=\"3_specular\"]\n"
+          end
+          io << "\n[resource]\n"
+          io << "diffuse_texture = ExtResource(\"1_diffuse\")\n"
+          io << "normal_texture = ExtResource(\"2_normal\")\n" if normal_res_path
+          io << "specular_texture = ExtResource(\"3_specular\")\n" if specular_res_path
+        end
+      end
+
+      def self.emit_polygon_2d_scene(
+        atlas_res_path : String,
+        entry : SpriteEntry,
+        hull : Transforms::Polygon::Hull,
+      ) : String
+        origin_x = (px = entry.pivot_x) ? px.to_f64 : (entry.orig_w.to_f64 * 0.5)
+        origin_y = (py = entry.pivot_y) ? py.to_f64 : (entry.orig_h.to_f64 * 0.5)
+
+        poly_coords = [] of String
+        uv_coords = [] of String
+        hull.vertices.each do |(vx, vy)|
+          px = (vx + entry.margin_left.to_f64 - origin_x).round(3)
+          py = (vy + entry.margin_top.to_f64 - origin_y).round(3)
+          ux = (entry.region.x.to_f64 + vx).round(3)
+          uy = (entry.region.y.to_f64 + vy).round(3)
+          poly_coords << "#{px}, #{py}"
+          uv_coords << "#{ux}, #{uy}"
+        end
+
+        node_name = entry.name.tr("/\\", "_").gsub(/[^A-Za-z0-9_]/, "_")
+        node_name = "SpritePolygon" if node_name.empty?
+
+        String.build do |io|
+          io << "[gd_scene load_steps=2 format=3]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(atlas_res_path) << "\" id=\"1_atlas\"]\n\n"
+          io << "[node name=\"" << Util.escape_godot_string(node_name) << "\" type=\"Polygon2D\"]\n"
+          io << "texture = ExtResource(\"1_atlas\")\n"
+          io << "polygon = PackedVector2Array(" << poly_coords.join(", ") << ")\n"
+          io << "uv = PackedVector2Array(" << uv_coords.join(", ") << ")\n"
+        end
+      end
+
       def self.emit_atlas_texture(atlas_res_path : String, entry : SpriteEntry, filter_clip : Bool = false) : String
         String.build do |io|
           io << "[gd_resource type=\"AtlasTexture\" load_steps=2 format=3]\n\n"
-          io << "[ext_resource type=\"Texture2D\" path=\"" << atlas_res_path << "\" id=\"1_atlas\"]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(atlas_res_path) << "\" id=\"1_atlas\"]\n\n"
           io << "[resource]\n"
           io << "atlas = ExtResource(\"1_atlas\")\n"
           io << "region = Rect2(" << entry.region.x << ", " << entry.region.y << ", " << entry.region.w << ", " << entry.region.h << ")\n"
@@ -75,7 +133,7 @@ module Strata
       ) : String
         String.build do |io|
           io << "[gd_resource type=\"StyleBoxTexture\" load_steps=2 format=3]\n\n"
-          io << "[ext_resource type=\"Texture2D\" path=\"" << texture_res_path << "\" id=\"1_tex\"]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(texture_res_path) << "\" id=\"1_tex\"]\n\n"
           io << "[resource]\n"
           io << "texture = ExtResource(\"1_tex\")\n"
           io << "texture_margin_left = " << margin_left.to_f64 << "\n"
@@ -146,7 +204,7 @@ module Strata
           io << "[gd_resource type=\"SpriteFrames\" load_steps=" << load_steps << " format=3]\n\n"
 
           used_pages.each do |page_idx|
-            res_p = escape_godot_string(page_res_paths[page_idx])
+            res_p = Util.escape_godot_string(page_res_paths[page_idx])
             io << "[ext_resource type=\"Texture2D\" path=\"" << res_p << "\" id=\"page_" << page_idx << "\"]\n"
           end
           io << "\n" unless used_pages.empty?
@@ -188,7 +246,7 @@ module Strata
             end
             io << "],\n"
             io << "\"loop\": " << anim_loop << ",\n"
-            io << "\"name\": &\"" << escape_godot_string(anim_name) << "\",\n"
+            io << "\"name\": &\"" << Util.escape_godot_string(anim_name) << "\",\n"
             io << "\"speed\": " << anim_fps << "\n"
             if anim_idx + 1 < anim_names.size
               io << "}, {\n"
@@ -197,10 +255,6 @@ module Strata
             end
           end
         end
-      end
-
-      private def self.escape_godot_string(value : String) : String
-        value.gsub('\\', "\\\\").gsub('"', "\\\"")
       end
     end
   end

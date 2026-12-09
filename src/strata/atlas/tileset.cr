@@ -1,11 +1,12 @@
 require "json"
 require "luster"
-require "random/secure"
 require "../geometry"
+require "../util"
 require "../codec/aseprite"
 require "../parallel"
 require "../transforms/resize"
 require "../transforms/blit"
+require "../transforms/slice"
 require "../godot/tileset_emitter"
 
 module Strata
@@ -33,6 +34,8 @@ module Strata
       property? debug_overlay : Bool
       property res_root : String?
       property jobs : Int32
+      property quantize_colors : Int32?
+      property? dither : Bool
 
       def initialize(
         @output_dir : String = ".",
@@ -57,6 +60,8 @@ module Strata
         @debug_overlay : Bool = false,
         @res_root : String? = nil,
         @jobs : Int32 = Parallel.default_jobs,
+        @quantize_colors : Int32? = nil,
+        @dither : Bool = true,
       )
       end
     end
@@ -134,7 +139,7 @@ module Strata
     # Cooks uniform-grid tilesets with per-tile edge extrusion (preventing sub-pixel bleeding)
     # and emits or non-destructively merges Godot 4 `TileSet` / `TileSetAtlasSource` `.tres` files.
     module TileSet
-      IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga"}
+      IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga", ".ase", ".aseprite"}
 
       def self.pack_sheet(
         sheet_path : String,
@@ -219,7 +224,7 @@ module Strata
         kept = [] of {String, Luster::Image}
         selected.tiles.each_with_index do |tile_img, idx|
           next if idx == 0 && selected.info.zero_is_empty? && options.skip_empty?
-          if options.skip_empty? && !cell_has_pixels?(tile_img.pixels, tile_img.width, 0, 0, tile_img.width, tile_img.height, options.alpha_threshold)
+          if options.skip_empty? && !Transforms::Slice.cell_has_pixels?(tile_img.pixels, tile_img.width, 0, 0, tile_img.width, tile_img.height, options.alpha_threshold)
             next
           end
           kept << {"#{stem}_#{idx}", tile_img}
@@ -249,16 +254,17 @@ module Strata
         raise ValidationError.new("slice_margin must be >= 0") if slice_margin < 0
         raise ValidationError.new("slice_spacing must be >= 0") if slice_spacing < 0
 
-        cell_w, cell_h, src_cols, src_rows = resolve_sheet_grid(
-          img.width,
-          img.height,
-          options.tile_width,
-          options.tile_height,
-          slice_columns || options.columns,
-          slice_rows,
-          slice_margin,
-          slice_spacing
+        slice_opts = Transforms::Slice::SliceOptions.new(
+          tile_width: options.tile_width,
+          tile_height: options.tile_height,
+          columns: slice_columns || options.columns,
+          rows: slice_rows,
+          margin: slice_margin,
+          spacing: slice_spacing,
+          skip_empty: options.skip_empty?,
+          alpha_threshold: options.alpha_threshold
         )
+        cell_w, cell_h, src_cols, src_rows = Transforms::Slice.resolve_grid(img.width, img.height, slice_opts)
 
         src_pix = img.pixels
         src_w = img.width
@@ -268,7 +274,7 @@ module Strata
           cy = slice_margin + row_idx * (cell_h + slice_spacing)
           src_cols.times do |col_idx|
             cx = slice_margin + col_idx * (cell_w + slice_spacing)
-            if options.skip_empty? && !cell_has_pixels?(src_pix, src_w, cx, cy, cell_w, cell_h, options.alpha_threshold)
+            if options.skip_empty? && !Transforms::Slice.cell_has_pixels?(src_pix, src_w, cx, cy, cell_w, cell_h, options.alpha_threshold)
               next
             end
             tile = Luster::Image.new(cell_w, cell_h, img.color_space)
@@ -308,7 +314,7 @@ module Strata
         raise ValidationError.new("Source directory does not exist: #{source_dir}") unless Dir.exists?(source_dir)
 
         files = [] of String
-        collect_images(source_dir, recursive, files)
+        Util.collect_files(source_dir, IMAGE_EXTS, recursive, files)
         files.sort!
         raise PackError.new("No tile images found in '#{source_dir}'") if files.empty?
 
@@ -316,7 +322,11 @@ module Strata
         loaded = Parallel.map(files, jobs: options.jobs) do |path|
           rel = Path[File.expand_path(path)].relative_to(expanded_root).to_s.tr("\\", "/")
           stem = rel.sub(/\.[^.\/]+\z/, "")
-          img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
+          img = if Codec::Aseprite.aseprite_file?(path)
+                  Codec::Aseprite.read(path).frames[0].image
+                else
+                  Luster.read(path, color_space: Luster::ColorSpace::SRGB)
+                end
           {stem, img}
         end
 
@@ -397,7 +407,14 @@ module Strata
         entries.sort_by! { |entry| {entry.row, entry.col, entry.name} }
 
         image_path = File.expand_path(File.join(out_dir_abs, "#{options.name}#{options.format.extension}"))
-        write_image_atomic(image_path, canvas, options.format, options.quality)
+        Util.write_image_atomic(
+          image_path,
+          canvas,
+          options.format,
+          options.quality,
+          quantize_colors: options.quantize_colors,
+          dither: options.dither?
+        )
         emitted_abs = [image_path]
 
         debug_path : String? = nil
@@ -406,12 +423,12 @@ module Strata
           entries.each do |entry|
             reg = entry.region
             if options.extrude > 0
-              draw_rect_outline(overlay, reg.x - options.extrude, reg.y - options.extrude, reg.w + 2 * options.extrude, reg.h + 2 * options.extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
+              Util.draw_rect_outline(overlay, reg.x - options.extrude, reg.y - options.extrude, reg.w + 2 * options.extrude, reg.h + 2 * options.extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
             end
-            draw_rect_outline(overlay, reg.x, reg.y, reg.w, reg.h, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
+            Util.draw_rect_outline(overlay, reg.x, reg.y, reg.w, reg.h, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
           end
           dbg = File.expand_path(File.join(out_dir_abs, "#{options.name}_debug.png"))
-          write_image_atomic(dbg, overlay, Luster::Format::PNG, 90)
+          Util.write_image_atomic(dbg, overlay, Luster::Format::PNG, 90)
           debug_path = dbg
           emitted_abs << dbg
         end
@@ -446,7 +463,7 @@ module Strata
                                separation: separation
                              )
                            end
-              write_text_atomic(ts_path, ts_content)
+              Util.write_text_atomic(ts_path, ts_content)
               resource_paths << ts_path
               emitted_abs << ts_path
             end
@@ -474,7 +491,7 @@ module Strata
                                 separation: separation
                               )
                             end
-              write_text_atomic(src_path, src_content)
+              Util.write_text_atomic(src_path, src_content)
               resource_paths << src_path
               emitted_abs << src_path
             end
@@ -507,7 +524,7 @@ module Strata
 
         manifest_path : String? = nil
         if options.emit_json?
-          write_text_atomic(manifest_abs, manifest.to_pretty_json)
+          Util.write_text_atomic(manifest_abs, manifest.to_pretty_json)
           manifest_path = manifest_abs
         end
 
@@ -519,129 +536,6 @@ module Strata
           debug_path: debug_path,
           warnings: warnings
         )
-      end
-
-      private def self.resolve_sheet_grid(
-        img_w : Int32,
-        img_h : Int32,
-        tile_w : Int32?,
-        tile_h : Int32?,
-        cols : Int32?,
-        rows : Int32?,
-        margin : Int32,
-        spacing : Int32,
-      ) : {Int32, Int32, Int32, Int32}
-        if (tw = tile_w) && (th = tile_h)
-          raise ValidationError.new("tile_width and tile_height must be > 0") if tw <= 0 || th <= 0
-          usable_w = img_w - 2 * margin
-          usable_h = img_h - 2 * margin
-          c = usable_w >= tw ? (usable_w + spacing) // (tw + spacing) : 0
-          r = usable_h >= th ? (usable_h + spacing) // (th + spacing) : 0
-          raise ValidationError.new("Tile size #{tw}x#{th} does not fit inside #{img_w}x#{img_h} sheet") if c <= 0 || r <= 0
-          return {tw, th, c, r}
-        end
-
-        if (c = cols) && (r = rows)
-          raise ValidationError.new("columns and rows must be > 0") if c <= 0 || r <= 0
-          usable_w = img_w - 2 * margin - (c - 1) * spacing
-          usable_h = img_h - 2 * margin - (r - 1) * spacing
-          if usable_w <= 0 || usable_h <= 0 || usable_w % c != 0 || usable_h % r != 0
-            raise ValidationError.new("Sheet #{img_w}x#{img_h} is not evenly divisible into #{c}x#{r} cells")
-          end
-          return {usable_w // c, usable_h // r, c, r}
-        end
-
-        raise ValidationError.new("TileSet.pack_sheet requires either tile_width/tile_height or columns/rows")
-      end
-
-      private def self.cell_has_pixels?(
-        pixels : ::Slice(Float32),
-        stride_w : Int32,
-        x0 : Int32,
-        y0 : Int32,
-        cell_w : Int32,
-        cell_h : Int32,
-        alpha_threshold : Float32,
-      ) : Bool
-        y = 0
-        while y < cell_h
-          row_off = (y0 + y) * stride_w + x0
-          x = 0
-          while x < cell_w
-            return true if pixels[(row_off + x) * 4 + 3] > alpha_threshold
-            x += 1
-          end
-          y += 1
-        end
-        false
-      end
-
-      private def self.collect_images(dir : String, recursive : Bool, out_files : Array(String)) : Nil
-        Dir.children(dir).sort!.each do |entry|
-          next if entry.starts_with?('.')
-          full = File.join(dir, entry)
-          next if File.symlink?(full)
-          if File.directory?(full)
-            collect_images(full, recursive, out_files) if recursive
-          elsif File.file?(full) && IMAGE_EXTS.includes?(File.extname(entry).downcase)
-            out_files << full
-          end
-        end
-      end
-
-      private def self.draw_rect_outline(
-        image : Luster::Image,
-        x0 : Int32,
-        y0 : Int32,
-        w : Int32,
-        h : Int32,
-        r : Float32,
-        g : Float32,
-        b : Float32,
-        a : Float32,
-      ) : Nil
-        return if w <= 0 || h <= 0
-        x1 = x0 + w - 1
-        y1 = y0 + h - 1
-        iw = image.width
-        ih = image.height
-
-        (x0..x1).each do |x|
-          next if x < 0 || x >= iw
-          image.set_pixel(x, y0, r, g, b, a) if y0 >= 0 && y0 < ih
-          image.set_pixel(x, y1, r, g, b, a) if y1 >= 0 && y1 < ih
-        end
-        (y0..y1).each do |y|
-          next if y < 0 || y >= ih
-          image.set_pixel(x0, y, r, g, b, a) if x0 >= 0 && x0 < iw
-          image.set_pixel(x1, y, r, g, b, a) if x1 >= 0 && x1 < iw
-        end
-      end
-
-      private def self.write_image_atomic(path : String, image : Luster::Image, format : Luster::Format, quality : Int32) : Nil
-        dir = File.dirname(path)
-        Strata.mkdir_p(dir)
-        tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-        begin
-          Luster.write(tmp, image, format: format, quality: quality)
-          File.rename(tmp, path)
-        rescue ex
-          File.delete(tmp) if File.file?(tmp)
-          raise ex
-        end
-      end
-
-      private def self.write_text_atomic(path : String, content : String) : Nil
-        dir = File.dirname(path)
-        Strata.mkdir_p(dir)
-        tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-        begin
-          File.write(tmp, content)
-          File.rename(tmp, path)
-        rescue ex
-          File.delete(tmp) if File.file?(tmp)
-          raise ex
-        end
       end
     end
   end

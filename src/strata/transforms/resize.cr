@@ -302,15 +302,19 @@ module Strata
         src_pix = image.pixels
         dst = Luster::Image.new(dst_w, dst_h, image.color_space)
         dst_pix = dst.pixels
+        x_lut = Array(Int32).new(dst_w) do |dx|
+          ((dx.to_f64 + 0.5) * src_w.to_f64 / dst_w.to_f64).floor.to_i32.clamp(0, src_w - 1)
+        end
 
         y = 0
         while y < dst_h
           sy = ((y.to_f64 + 0.5) * src_h.to_f64 / dst_h.to_f64).floor.to_i32.clamp(0, src_h - 1)
+          row_src = sy * src_w
+          row_dst = y * dst_w
           x = 0
           while x < dst_w
-            sx = ((x.to_f64 + 0.5) * src_w.to_f64 / dst_w.to_f64).floor.to_i32.clamp(0, src_w - 1)
-            src_idx = (sy * src_w + sx) * 4
-            dst_idx = (y * dst_w + x) * 4
+            src_idx = (row_src + x_lut[x]) * 4
+            dst_idx = (row_dst + x) * 4
             dst_pix[dst_idx] = src_pix[src_idx]
             dst_pix[dst_idx + 1] = src_pix[src_idx + 1]
             dst_pix[dst_idx + 2] = src_pix[src_idx + 2]

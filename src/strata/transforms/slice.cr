@@ -1,5 +1,5 @@
 require "luster"
-require "random/secure"
+require "../util"
 require "../codec/aseprite"
 
 module Strata
@@ -122,14 +122,14 @@ module Strata
 
         frames.map do |(name, frame_img)|
           out_path = File.join(out_abs, "#{name}#{ext}")
-          write_atomic(out_path, frame_img, format, quality)
+          Util.write_image_atomic(out_path, frame_img, format, quality)
           out_path
         end
       rescue ex : Luster::Error
         raise Error.new(ex.message || "Failed to slice spritesheet '#{input_path}'")
       end
 
-      private def self.resolve_grid(img_w : Int32, img_h : Int32, options : SliceOptions) : {Int32, Int32, Int32, Int32}
+      def self.resolve_grid(img_w : Int32, img_h : Int32, options : SliceOptions) : {Int32, Int32, Int32, Int32}
         margin = options.margin
         spacing = options.spacing
 
@@ -156,7 +156,7 @@ module Strata
         raise ValidationError.new("SliceOptions requires either tile_width/tile_height or columns/rows")
       end
 
-      private def self.cell_has_pixels?(
+      def self.cell_has_pixels?(
         pixels : ::Slice(Float32),
         stride_w : Int32,
         x0 : Int32,
@@ -176,19 +176,6 @@ module Strata
           y += 1
         end
         false
-      end
-
-      private def self.write_atomic(path : String, image : Luster::Image, format : Luster::Format, quality : Int32) : Nil
-        dir = File.dirname(path)
-        Strata.mkdir_p(dir)
-        tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-        begin
-          Luster.write(tmp, image, format: format, quality: quality)
-          File.rename(tmp, path)
-        rescue ex
-          File.delete(tmp) if File.file?(tmp)
-          raise ex
-        end
       end
     end
   end

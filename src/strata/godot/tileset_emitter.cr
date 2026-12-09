@@ -1,3 +1,5 @@
+require "../util"
+
 module Strata
   module Godot
     # Emits and non-destructively merges Godot 4 `TileSetAtlasSource` and `TileSet` `.tres` resources.
@@ -8,6 +10,10 @@ module Strata
       EXT_ID_REGEX         = /\bid="([^"]+)"/
       EXT_PATH_REGEX       = /\bpath="[^"]*"/
       TEXTURE_REF_REGEX    = /\Atexture\s*=\s*ExtResource\("([^"]+)"\)/
+      MARGINS_KEY_REGEX    = /\Amargins\s*=/
+      SEPARATION_KEY_REGEX = /\Aseparation\s*=/
+      REGION_KEY_REGEX     = /\Atexture_region_size\s*=/
+      TILE_SIZE_KEY_REGEX  = /\Atile_size\s*=/
 
       def self.emit_atlas_source(
         texture_res_path : String,
@@ -20,7 +26,7 @@ module Strata
         sorted = normalize_coords(coords)
         String.build do |io|
           io << "[gd_resource type=\"TileSetAtlasSource\" load_steps=2 format=3]\n\n"
-          io << "[ext_resource type=\"Texture2D\" path=\"" << texture_res_path << "\" id=\"1_atlas\"]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(texture_res_path) << "\" id=\"1_atlas\"]\n\n"
           io << "[resource]\n"
           io << "texture = ExtResource(\"1_atlas\")\n"
           io << "margins = Vector2i(" << margins << ", " << margins << ")\n" if margins > 0
@@ -43,7 +49,7 @@ module Strata
         sorted = normalize_coords(coords)
         String.build do |io|
           io << "[gd_resource type=\"TileSet\" load_steps=3 format=3]\n\n"
-          io << "[ext_resource type=\"Texture2D\" path=\"" << texture_res_path << "\" id=\"1_atlas\"]\n\n"
+          io << "[ext_resource type=\"Texture2D\" path=\"" << Util.escape_godot_string(texture_res_path) << "\" id=\"1_atlas\"]\n\n"
           io << "[sub_resource type=\"TileSetAtlasSource\" id=\"TileSetAtlasSource_0\"]\n"
           io << "texture = ExtResource(\"1_atlas\")\n"
           io << "margins = Vector2i(" << margins << ", " << margins << ")\n" if margins > 0
@@ -209,7 +215,7 @@ module Strata
 
         line = out[chosen]
         if EXT_PATH_REGEX.matches?(line)
-          out[chosen] = line.sub(EXT_PATH_REGEX, "path=\"#{new_path}\"")
+          out[chosen] = line.sub(EXT_PATH_REGEX, "path=\"#{Util.escape_godot_string(new_path)}\"")
           {out, true}
         else
           {out, false}
@@ -240,13 +246,13 @@ module Strata
 
         core.each do |line|
           stripped = line.strip
-          if stripped.starts_with?("margins") && stripped.includes?('=')
+          if MARGINS_KEY_REGEX.matches?(stripped)
             filtered << "margins = Vector2i(#{margins}, #{margins})"
             seen_margins = true
-          elsif stripped.starts_with?("separation") && stripped.includes?('=')
+          elsif SEPARATION_KEY_REGEX.matches?(stripped)
             filtered << "separation = Vector2i(#{separation}, #{separation})"
             seen_separation = true
-          elsif stripped.starts_with?("texture_region_size") && stripped.includes?('=')
+          elsif REGION_KEY_REGEX.matches?(stripped)
             filtered << "texture_region_size = Vector2i(#{tile_width}, #{tile_height})"
             seen_region_size = true
           elsif m = TILE_COORD_ANY_REGEX.match(stripped)
@@ -288,7 +294,7 @@ module Strata
         seen_tile_size = false
         out = core.map do |line|
           stripped = line.strip
-          if stripped.starts_with?("tile_size") && stripped.includes?('=')
+          if TILE_SIZE_KEY_REGEX.matches?(stripped)
             seen_tile_size = true
             "tile_size = Vector2i(#{tile_width}, #{tile_height})"
           else

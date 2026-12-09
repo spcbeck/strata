@@ -16,15 +16,17 @@ module Strata
 
         y = 0
         while y < h
+          off = y * w * 4 + 3
           x = 0
           while x < w
-            alpha = pix[(y * w + x) * 4 + 3]
+            alpha = pix[off]
             if alpha > alpha_threshold
               min_x = x if x < min_x
               max_x = x if x > max_x
               min_y = y if y < min_y
               max_y = y if y > max_y
             end
+            off += 4
             x += 1
           end
           y += 1
@@ -84,9 +86,10 @@ module Strata
 
         y = 0
         while y < h
+          off = y * w * 4 + 3
           x = 0
           while x < w
-            alpha = pix[(y * w + x) * 4 + 3]
+            alpha = pix[off]
             uses_transparency = true if alpha < (254.5_f32 / 255.0_f32)
             if alpha > (0.5_f32 / 255.0_f32) && alpha < (254.5_f32 / 255.0_f32)
               semitransparent_pixels += 1
@@ -99,6 +102,7 @@ module Strata
               min_y = y if y < min_y
               max_y = y if y > max_y
             end
+            off += 4
             x += 1
           end
           y += 1

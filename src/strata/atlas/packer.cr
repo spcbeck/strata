@@ -1,14 +1,15 @@
 require "digest/sha256"
 require "json"
 require "luster"
-require "random/secure"
 require "../geometry"
+require "../util"
 require "../codec/aseprite"
 require "../parallel"
 require "../transforms/trim"
 require "../transforms/resize"
 require "../transforms/blit"
 require "../transforms/slice"
+require "../transforms/polygon"
 require "../godot/atlas_emitter"
 require "./max_rects"
 
@@ -44,6 +45,14 @@ module Strata
       property jobs : Int32
       property fps : Float64
       property res_root : String?
+      property quantize_colors : Int32?
+      property? dither : Bool
+      property companion_suffixes : Array(String)?
+      property? emit_godot_canvas_texture : Bool
+      property? emit_godot_polygon_mesh : Bool
+      property polygon_max_vertices : Int32
+      property pivots : Hash(String, {Int32, Int32})?
+      property user_data : Hash(String, String)?
 
       def initialize(
         @output_dir : String = ".",
@@ -75,6 +84,14 @@ module Strata
         @jobs : Int32 = Parallel.default_jobs,
         @fps : Float64 = 12.0,
         @res_root : String? = nil,
+        @quantize_colors : Int32? = nil,
+        @dither : Bool = true,
+        @companion_suffixes : Array(String)? = nil,
+        @emit_godot_canvas_texture : Bool = false,
+        @emit_godot_polygon_mesh : Bool = false,
+        @polygon_max_vertices : Int32 = 8,
+        @pivots : Hash(String, {Int32, Int32})? = nil,
+        @user_data : Hash(String, String)? = nil,
       )
         @heuristic = heuristic.is_a?(Heuristic) ? heuristic : Heuristic.parse(heuristic)
       end
@@ -94,6 +111,7 @@ module Strata
       getter sprite_count : Int32 = 0
       getter used_pixels : Int64 = 0_i64
       getter fill_ratio : Float64 = 0.0
+      getter companions : Hash(String, String) = {} of String => String
 
       def initialize(
         @index : Int32,
@@ -103,6 +121,7 @@ module Strata
         @sprite_count : Int32 = 0,
         @used_pixels : Int64 = 0_i64,
         @fill_ratio : Float64 = 0.0,
+        @companions : Hash(String, String) = {} of String => String,
       )
       end
     end
@@ -133,6 +152,7 @@ module Strata
 
       getter manifest : PackManifest
       getter page_paths : Array(String)
+      getter companion_paths : Array(String) = [] of String
       getter manifest_path : String?
       getter resource_paths : Array(String)
       getter debug_paths : Array(String) = [] of String
@@ -147,6 +167,7 @@ module Strata
         @debug_paths : Array(String) = [] of String,
         @stale_files_removed : Array(String) = [] of String,
         @warnings : Array(String) = [] of String,
+        @companion_paths : Array(String) = [] of String,
       )
       end
     end
@@ -156,7 +177,8 @@ module Strata
       image : Luster::Image,
       bounds : TrimBounds,
       trimmed : Bool,
-      content_hash : String
+      content_hash : String,
+      hull : Transforms::Polygon::Hull? = nil
 
     private record PlacedSprite,
       sprite : PreparedSprite,
@@ -172,7 +194,9 @@ module Strata
     # Packs multiple sprites into tight multi-page MaxRects texture atlases with optional
     # alpha-trimming, alpha-bleeding, edge extrusion, JSON manifest, and Godot 4 `.tres` outputs.
     module Packer
-      IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga", ".ase", ".aseprite"}
+      IMAGE_EXTS            = Set{".png", ".webp", ".jpg", ".jpeg", ".tga", ".ase", ".aseprite"}
+      NORMAL_SUFFIX_REGEX   = /\A_?(?:n|norm|normal)\z/i
+      SPECULAR_SUFFIX_REGEX = /\A_?(?:s|spec|specular)\z/i
 
       def self.read_manifest(path : String) : PackManifest?
         return unless File.file?(path)
@@ -185,32 +209,165 @@ module Strata
         raise ValidationError.new("Source directory does not exist: #{source_dir}") unless Dir.exists?(source_dir)
 
         files = [] of String
-        collect_images(source_dir, recursive, files)
+        Util.collect_files(source_dir, IMAGE_EXTS, recursive, files)
         files.sort!
         raise PackError.new("No sprite images found in '#{source_dir}'") if files.empty?
 
-        expanded_root = File.expand_path(source_dir)
-        per_file_inputs = Parallel.map(files, jobs: options.jobs) do |path|
-          rel = Path[File.expand_path(path)].relative_to(expanded_root).to_s.gsub('\\', '/')
-          stem = rel.sub(/\.[^.\/]+\z/, "")
-          if Codec::Aseprite.aseprite_file?(path)
-            doc = Codec::Aseprite.read(path)
-            if doc.frames.size == 1
-              [{stem, doc.frames[0].image}]
-            else
-              pad_w = Math.max(2, doc.frames.size.to_s.size)
-              doc.frames.map_with_index do |frame, idx|
-                {"#{stem}_#{idx.to_s.rjust(pad_w, '0')}", frame.image}
+        pack_files(files, source_dir, options)
+      end
+
+      def self.pack_files(
+        files : Array(String),
+        root_dir : String,
+        options : PackOptions,
+        only_layers : Array(String)? = nil,
+        exclude_layers : Array(String)? = nil,
+        include_hidden : Bool = false,
+      ) : PackResult
+        raise PackError.new("No sprite images found in '#{root_dir}'") if files.empty?
+
+        is_single_file = File.file?(root_dir)
+        expanded_root = File.expand_path(root_dir)
+        file_stems = files.map do |path|
+          stem = if is_single_file
+                   File.basename(path, File.extname(path))
+                 else
+                   rel = Path[File.expand_path(path)].relative_to(expanded_root).to_s.tr("\\", "/")
+                   rel.sub(/\.[^.\/]+\z/, "")
+                 end
+          {path, stem}
+        end
+        all_stems = file_stems.map(&.[1]).to_set
+
+        base_files = [] of {String, String}
+        companion_files = [] of {String, String, String}
+        suffixes = (options.companion_suffixes || [] of String).reject(&.empty?).uniq!.sort_by! { |suf| -suf.size }
+
+        if suffixes.empty?
+          base_files = file_stems
+        else
+          file_stems.each do |(path, stem)|
+            matched_base : String? = nil
+            matched_suf : String? = nil
+            unless Codec::Aseprite.aseprite_file?(path)
+              suffixes.each do |suf|
+                next unless stem.ends_with?(suf) && stem.size > suf.size
+                cand_base = stem[0...(stem.size - suf.size)]
+                if all_stems.includes?(cand_base)
+                  matched_base = cand_base
+                  matched_suf = suf
+                  break
+                end
               end
             end
-          else
-            img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
-            [{stem, img}]
+
+            if (m_base = matched_base) && (m_suf = matched_suf)
+              companion_files << {path, m_base, m_suf}
+            else
+              base_files << {path, stem}
+            end
           end
         end
-        inputs = per_file_inputs.flatten
 
-        pack(inputs, options)
+        raise PackError.new("No sprite images found in '#{root_dir}'") if base_files.empty?
+
+        namespace_ase_tags = base_files.size > 1
+
+        per_file_results = Parallel.map(base_files, jobs: options.jobs) do |(path, stem)|
+          frames = [] of {String, Luster::Image}
+          file_anims = {} of String => Array(String)
+          file_anim_cfgs = {} of String => Godot::AtlasEmitter::AnimationConfig
+          file_pivots = {} of String => {Int32, Int32}
+          file_user_data = {} of String => String
+          is_ase = false
+
+          if Codec::Aseprite.aseprite_file?(path)
+            is_ase = true
+            doc = Codec::Aseprite.read(
+              path,
+              only_layers: only_layers,
+              exclude_layers: exclude_layers,
+              include_hidden: include_hidden
+            )
+            frame_names = if doc.frames.size == 1
+                            [stem]
+                          else
+                            pad_w = Math.max(2, doc.frames.size.to_s.size)
+                            doc.frames.map_with_index { |_frame, idx| "#{stem}_#{idx.to_s.rjust(pad_w, '0')}" }
+                          end
+            doc.frames.each_with_index { |frame, idx| frames << {frame_names[idx], frame.image} }
+
+            if doc.frames.size > 1 || !doc.tags.empty?
+              raw_anims, raw_cfgs = doc.build_animations(frame_names, default_fps: options.fps)
+              raw_anims.each do |tag_name, refs|
+                final_tag = namespace_ase_tags ? "#{stem}/#{tag_name}" : tag_name
+                file_anims[final_tag] = refs
+                if cfg = raw_cfgs[tag_name]?
+                  file_anim_cfgs[final_tag] = cfg
+                end
+              end
+            end
+
+            collect_aseprite_frame_metadata(doc, frame_names, file_pivots, file_user_data)
+          else
+            img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
+            frames << {stem, img}
+          end
+
+          {frames, file_anims, file_anim_cfgs, file_pivots, file_user_data, is_ase}
+        end
+
+        inputs = [] of {String, Luster::Image}
+        ase_anims = {} of String => Array(String)
+        auto_anim_cfgs = {} of String => Godot::AtlasEmitter::AnimationConfig
+        auto_pivots = {} of String => {Int32, Int32}
+        auto_user_data = {} of String => String
+        non_ase_entries = [] of SpriteEntry
+
+        per_file_results.each do |(frames, file_anims, file_anim_cfgs, file_pivots, file_user_data, is_ase)|
+          inputs.concat(frames)
+          file_anims.each { |key, val| ase_anims[key] = val }
+          file_anim_cfgs.each { |key, val| auto_anim_cfgs[key] = val }
+          file_pivots.each { |key, val| auto_pivots[key] = val }
+          file_user_data.each { |key, val| auto_user_data[key] = val }
+          unless is_ase
+            frames.each do |(name, img)|
+              non_ase_entries << SpriteEntry.new(name: name, page: 0, region: Rect.new(0, 0, img.width, img.height), orig_w: img.width, orig_h: img.height)
+            end
+          end
+        end
+
+        companions_map : Hash(String, Hash(String, Luster::Image))? = nil
+        unless companion_files.empty?
+          loaded_companions = Parallel.map(companion_files, jobs: options.jobs) do |(path, base_stem, suf)|
+            {base_stem, suf, Luster.read(path, color_space: Luster::ColorSpace::SRGB)}
+          end
+          cmap = Hash(String, Hash(String, Luster::Image)).new { |hash, key| hash[key] = {} of String => Luster::Image }
+          loaded_companions.each do |(base_stem, suf, img)|
+            cmap[base_stem][suf] = img
+          end
+          companions_map = cmap unless cmap.empty?
+        end
+
+        effective_opts = options
+        effective_opts.animation_configs = merge_hash(auto_anim_cfgs, options.animation_configs)
+        effective_opts.pivots = merge_hash(auto_pivots, options.pivots)
+        effective_opts.user_data = merge_hash(auto_user_data, options.user_data)
+
+        explicit_anims : Hash(String, Array(String))? = nil
+        unless ase_anims.empty?
+          merged_anims = ase_anims.dup
+          unless non_ase_entries.empty?
+            detected = Godot::AtlasEmitter.detect_animations(non_ase_entries)
+            detected.each do |anim_name, entries|
+              next if merged_anims.has_key?(anim_name)
+              merged_anims[anim_name] = entries.map(&.name)
+            end
+          end
+          explicit_anims = merged_anims
+        end
+
+        pack(inputs, effective_opts, explicit_animations: explicit_anims, companions: companions_map)
       rescue ex : Luster::Error
         raise Strata::Error.new(ex.message || "Failed reading atlas input image")
       end
@@ -260,7 +417,7 @@ module Strata
         subdirs.each do |sub|
           sub_dir = File.join(source_dir, sub)
           sub_files = [] of String
-          collect_images(sub_dir, true, sub_files)
+          Util.collect_files(sub_dir, IMAGE_EXTS, true, sub_files)
           next if sub_files.empty?
 
           sub_opts = options
@@ -293,11 +450,19 @@ module Strata
 
         if extract_slices
           inputs, auto_nine_slices = doc.extract_slice_images
-          merged_ns = auto_nine_slices.dup
-          if existing_ns = options.nine_slice_configs
-            existing_ns.each { |key, val| merged_ns[key] = val }
+          auto_pivots = {} of String => {Int32, Int32}
+          auto_user_data = {} of String => String
+          doc.slices.each do |slice|
+            if slice.has_pivot? && (key = slice.primary_key) && (px = key.pivot_x) && (py = key.pivot_y)
+              auto_pivots[slice.name] = {px, py}
+            end
+            if ud = slice.user_data
+              auto_user_data[slice.name] = ud
+            end
           end
-          effective_opts.nine_slice_configs = merged_ns unless merged_ns.empty?
+          effective_opts.nine_slice_configs = merge_hash(auto_nine_slices, options.nine_slice_configs)
+          effective_opts.pivots = merge_hash(auto_pivots, options.pivots)
+          effective_opts.user_data = merge_hash(auto_user_data, options.user_data)
           return pack(inputs, effective_opts)
         end
 
@@ -314,29 +479,28 @@ module Strata
         inputs = doc.frames.map_with_index { |frame, idx| {frame_names[idx], frame.image} }
         exp_anims, auto_anim_configs = doc.build_animations(frame_names, default_fps: options.fps)
 
-        merged_anims = auto_anim_configs.dup
-        if existing_anims = options.animation_configs
-          existing_anims.each { |key, val| merged_anims[key] = val }
-        end
-        effective_opts.animation_configs = merged_anims unless merged_anims.empty?
+        effective_opts.animation_configs = merge_hash(auto_anim_configs, options.animation_configs)
 
+        auto_ns = {} of String => Godot::AtlasEmitter::NineSliceConfig
         if doc.frames.size == 1 && !doc.slices.empty?
           full_bounds = Rect.new(0, 0, doc.width, doc.height)
-          existing_ns = effective_opts.nine_slice_configs
-          merged_ns = existing_ns ? existing_ns.dup : {} of String => Godot::AtlasEmitter::NineSliceConfig
-          unless merged_ns.has_key?(frame_names[0])
-            doc.slices.each do |slice|
-              next unless slice.nine_patch?
-              key = slice.primary_key
-              next unless key && key.frame == 0 && key.bounds == full_bounds
-              if ns_cfg = key.nine_slice_config
-                merged_ns[frame_names[0]] = ns_cfg
-                break
-              end
+          doc.slices.each do |slice|
+            next unless slice.nine_patch?
+            key = slice.primary_key
+            next unless key && key.frame == 0 && key.bounds == full_bounds
+            if ns_cfg = key.nine_slice_config
+              auto_ns[frame_names[0]] = ns_cfg
+              break
             end
           end
-          effective_opts.nine_slice_configs = merged_ns unless merged_ns.empty?
         end
+        effective_opts.nine_slice_configs = merge_hash(auto_ns, options.nine_slice_configs)
+
+        auto_pivots = {} of String => {Int32, Int32}
+        auto_user_data = {} of String => String
+        collect_aseprite_frame_metadata(doc, frame_names, auto_pivots, auto_user_data)
+        effective_opts.pivots = merge_hash(auto_pivots, options.pivots)
+        effective_opts.user_data = merge_hash(auto_user_data, options.user_data)
 
         pack(inputs, effective_opts, explicit_animations: exp_anims)
       end
@@ -345,14 +509,15 @@ module Strata
         inputs : Array({String, Luster::Image}),
         options : PackOptions,
         explicit_animations : Hash(String, Array(String))? = nil,
+        companions : Hash(String, Hash(String, Luster::Image))? = nil,
       ) : PackResult
         Strata.validate_output_format!(options.format)
         raise PackError.new("Cannot pack empty sprite list") if inputs.empty?
         raise ValidationError.new("max_width and max_height must be > 0") if options.max_width <= 0 || options.max_height <= 0
         raise ValidationError.new("padding and extrude must be >= 0") if options.padding < 0 || options.extrude < 0
         has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
-        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice)
-          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, or StyleBoxTexture resources")
+        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh?)
+          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, or Polygon2D resources")
         end
 
         seen_names = Set(String).new
@@ -362,19 +527,54 @@ module Strata
           end
         end
 
+        ordered_suffixes = [] of String
+        if initial_comp_map = companions
+          present_suffixes = initial_comp_map.values.flat_map(&.keys).uniq!.sort!
+          present_set = present_suffixes.to_set
+          seen_suf = Set(String).new
+          if opt_sufs = options.companion_suffixes
+            opt_sufs.each do |suf|
+              ordered_suffixes << suf if present_set.includes?(suf) && seen_suf.add?(suf)
+            end
+          end
+          present_suffixes.each do |suf|
+            ordered_suffixes << suf if seen_suf.add?(suf)
+          end
+        end
+
         prepared = Parallel.map(inputs, jobs: options.jobs) do |(name, img)|
+          if sprite_comps = companions.try(&.[name]?)
+            sprite_comps.each do |suf, comp_img|
+              if comp_img.width != img.width || comp_img.height != img.height
+                raise ValidationError.new("Companion '#{name}#{suf}' (#{comp_img.width}x#{comp_img.height}) does not match sprite '#{name}' (#{img.width}x#{img.height})")
+              end
+            end
+          end
+
           trimmed_img, bounds = if options.trim?
                                   Transforms::Trim.trim(img, alpha_threshold: options.alpha_threshold)
                                 else
                                   {img.clone, TrimBounds.new(img.width, img.height, Rect.new(0, 0, img.width, img.height))}
                                 end
           final_img = options.bleed? ? Luster::Transforms::Bleed.call(trimmed_img, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : trimmed_img
+          hull = if options.emit_godot_polygon_mesh?
+                   Transforms::Polygon.compute_hull(final_img, alpha_threshold: options.alpha_threshold, max_vertices: options.polygon_max_vertices)
+                 end
+
+          sprite_comps = companions.try(&.[name]?)
+          hash = if sprite_comps && !sprite_comps.empty?
+                   hash_image_with_companions(final_img, sprite_comps)
+                 else
+                   hash_image(final_img)
+                 end
+
           PreparedSprite.new(
             name: name,
             image: final_img,
             bounds: bounds,
             trimmed: options.trim? && bounds.trimmed?,
-            content_hash: hash_image(final_img)
+            content_hash: hash,
+            hull: hull
           )
         end
 
@@ -445,12 +645,16 @@ module Strata
 
         Strata.mkdir_p(out_dir_abs)
         ext = options.format.extension
-        page_infos = [] of PageInfo
-        page_paths = [] of String
+        page_infos = Array(PageInfo).new(pages.size)
+        page_paths = Array(String).new(pages.size)
         page_res_paths = {} of Int32 => String
+        effective_page_res_paths = {} of Int32 => String
+        page_companions = Array(Array({String, String, String})).new(pages.size)
         sprite_entries = [] of SpriteEntry
+        hulls_by_name = {} of String => Transforms::Polygon::Hull
         warnings = [] of String
         emitted_abs = [] of String
+        companion_paths = [] of String
 
         total_used_pixels = 0_i64
         total_page_area = 0_i64
@@ -459,6 +663,22 @@ module Strata
           page_name = "#{options.name}_#{page_idx}#{ext}"
           page_path = File.expand_path(File.join(out_dir_abs, page_name))
           page_paths << page_path
+
+          comp_entries = [] of {String, String, String}
+          comp_manifest_map = {} of String => String
+          if page_comp_map = companions
+            ordered_suffixes.each do |suf|
+              has_any = page.placements.any? { |placed| page_comp_map[placed.sprite.name]?.try(&.has_key?(suf)) == true }
+              next unless has_any
+              comp_name = "#{options.name}_#{page_idx}#{suf}#{ext}"
+              comp_path = File.expand_path(File.join(out_dir_abs, comp_name))
+              comp_entries << {suf, comp_name, comp_path}
+              comp_manifest_map[suf] = comp_name
+              companion_paths << comp_path
+              emitted_abs << comp_path
+            end
+          end
+          page_companions << comp_entries
 
           page_used = page.placements.sum { |placed| placed.sprite.image.width.to_i64 * placed.sprite.image.height.to_i64 }
           page_area = page.width.to_i64 * page.height.to_i64
@@ -473,63 +693,74 @@ module Strata
             height: page.height,
             sprite_count: page.placements.size,
             used_pixels: page_used,
-            fill_ratio: page_fill
+            fill_ratio: page_fill,
+            companions: comp_manifest_map
           )
           if res_root = options.res_root
-            page_res_paths[page_idx] = Luster::Godot::MaterialEmitter.res_path(page_path, res_root)
+            diffuse_res = Luster::Godot::MaterialEmitter.res_path(page_path, res_root)
+            page_res_paths[page_idx] = diffuse_res
+            effective_page_res_paths[page_idx] = diffuse_res
           end
 
           page.placements.each do |placed|
             reg_w = placed.rotated ? placed.sprite.image.height : placed.sprite.image.width
             reg_h = placed.rotated ? placed.sprite.image.width : placed.sprite.image.height
             region = Rect.new(placed.x, placed.y, reg_w, reg_h)
-            b = placed.sprite.bounds
-            sprite_entries << SpriteEntry.new(
-              name: placed.sprite.name,
-              page: page_idx,
-              region: region,
-              orig_w: b.orig_w,
-              orig_h: b.orig_h,
-              margin_left: b.margin_left,
-              margin_top: b.margin_top,
-              trimmed: placed.sprite.trimmed,
-              rotated: placed.rotated
-            )
+            sprite_entries << build_sprite_entry(placed.sprite, page_idx, region, placed.rotated, nil, options, hulls_by_name)
 
             aliases[placed.sprite.name].each do |alias_prep|
-              ab = alias_prep.bounds
-              sprite_entries << SpriteEntry.new(
-                name: alias_prep.name,
-                page: page_idx,
-                region: region,
-                orig_w: ab.orig_w,
-                orig_h: ab.orig_h,
-                margin_left: ab.margin_left,
-                margin_top: ab.margin_top,
-                trimmed: alias_prep.trimmed,
-                rotated: placed.rotated,
-                alias_of: placed.sprite.name
-              )
+              sprite_entries << build_sprite_entry(alias_prep, page_idx, region, placed.rotated, placed.sprite.name, options, hulls_by_name)
             end
           end
         end
 
         sprite_entries.sort_by!(&.name)
 
-        # Validate & stage Godot .tres outputs before writing files or cleaning stale files.
+        # Validate & stage Godot .tres/.tscn outputs before writing files or cleaning stale files.
         tres_writes = [] of {String, String}
-        if options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice
-          if options.res_root.nil?
+        if options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_canvas_texture? || options.emit_godot_polygon_mesh?
+          res_root = options.res_root
+          if res_root.nil?
             warnings << "Skipping Godot 4 .tres emission for atlas '#{options.name}' (res_root not specified)"
           else
             frames_path = options.emit_godot_sprite_frames? ? File.expand_path(File.join(out_dir_abs, "#{options.name}_frames.tres")) : nil
             seen_tres = {} of String => String
 
+            if options.emit_godot_canvas_texture?
+              pages.size.times do |page_idx|
+                diffuse_res = page_res_paths[page_idx]
+                normal_res : String? = nil
+                specular_res : String? = nil
+                page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
+                  if normal_res.nil? && NORMAL_SUFFIX_REGEX.matches?(suf)
+                    normal_res = Luster::Godot::MaterialEmitter.res_path(comp_path, res_root)
+                  elsif specular_res.nil? && SPECULAR_SUFFIX_REGEX.matches?(suf)
+                    specular_res = Luster::Godot::MaterialEmitter.res_path(comp_path, res_root)
+                  end
+                end
+                canvas_tres = Godot::AtlasEmitter.emit_canvas_texture(
+                  diffuse_res,
+                  normal_res_path: normal_res,
+                  specular_res_path: specular_res
+                )
+                canvas_path = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_canvas.tres"))
+                if existing = seen_tres[canvas_path]?
+                  raise PackError.new("Godot CanvasTexture path collision: '#{existing}' and page #{page_idx} both map to '#{canvas_path}'")
+                end
+                if frames_path && canvas_path == frames_path
+                  raise PackError.new("Godot CanvasTexture for page #{page_idx} collides with SpriteFrames output '#{frames_path}'")
+                end
+                seen_tres[canvas_path] = "page_#{page_idx}_canvas"
+                tres_writes << {canvas_path, canvas_tres}
+                effective_page_res_paths[page_idx] = Luster::Godot::MaterialEmitter.res_path(canvas_path, res_root)
+              end
+            end
+
             if options.emit_godot_atlas?
               sprite_entries.each do |entry|
-                atlas_res = page_res_paths[entry.page]
+                atlas_res = effective_page_res_paths[entry.page]
                 tres = Godot::AtlasEmitter.emit_atlas_texture(atlas_res, entry, filter_clip: options.godot_filter_clip?)
-                tres_path = resolve_atlas_tres_path(out_dir_abs, entry.name, options.preserve_subdirs?)
+                tres_path = resolve_atlas_resource_path(out_dir_abs, entry.name, options.preserve_subdirs?)
                 if existing = seen_tres[tres_path]?
                   raise PackError.new("Godot AtlasTexture path collision: sprites '#{existing}' and '#{entry.name}' both map to '#{tres_path}' (enable preserve_subdirs or rename sprites)")
                 end
@@ -545,7 +776,7 @@ module Strata
               unless ns_configs.empty?
                 sprite_entries.each do |entry|
                   next unless ns = ns_configs[entry.name]?
-                  atlas_res = page_res_paths[entry.page]
+                  atlas_res = effective_page_res_paths[entry.page]
                   sb_tres = Godot::AtlasEmitter.emit_style_box_texture(
                     atlas_res,
                     margin_left: ns.left,
@@ -554,7 +785,7 @@ module Strata
                     margin_bottom: ns.bottom,
                     region: entry.region
                   )
-                  sb_path = resolve_atlas_tres_path(out_dir_abs, "#{entry.name}_stylebox", options.preserve_subdirs?)
+                  sb_path = resolve_atlas_resource_path(out_dir_abs, "#{entry.name}_stylebox", options.preserve_subdirs?)
                   if existing = seen_tres[sb_path]?
                     raise PackError.new("Godot StyleBoxTexture path collision: '#{existing}' and '#{entry.name}' both map to '#{sb_path}'")
                   end
@@ -581,7 +812,7 @@ module Strata
                         Godot::AtlasEmitter.detect_animations(sprite_entries)
                       end
               frames_tres = Godot::AtlasEmitter.emit_sprite_frames(
-                page_res_paths,
+                effective_page_res_paths,
                 anims,
                 fps: options.fps,
                 filter_clip: options.godot_filter_clip?,
@@ -589,11 +820,26 @@ module Strata
               )
               tres_writes << {frames_path, frames_tres}
             end
+
+            if options.emit_godot_polygon_mesh?
+              sprite_entries.each do |entry|
+                next unless hull = hulls_by_name[entry.name]?
+                next if hull.vertices.empty?
+                atlas_res = effective_page_res_paths[entry.page]
+                poly_tscn = Godot::AtlasEmitter.emit_polygon_2d_scene(atlas_res, entry, hull)
+                poly_path = resolve_atlas_resource_path(out_dir_abs, "#{entry.name}_polygon", options.preserve_subdirs?, ext: ".tscn")
+                if existing = seen_tres[poly_path]?
+                  raise PackError.new("Godot Polygon2D path collision: '#{existing}' and '#{entry.name}' both map to '#{poly_path}'")
+                end
+                seen_tres[poly_path] = entry.name
+                tres_writes << {poly_path, poly_tscn}
+              end
+            end
           end
         end
 
-        debug_paths = [] of String
-        pages.each_with_index do |page, page_idx|
+        indexed_pages = pages.map_with_index { |page, page_idx| {page_idx, page} }
+        encoded_pages = Parallel.map(indexed_pages, jobs: options.jobs) do |(page_idx, page)|
           canvas = Luster::Image.new(page.width, page.height, Luster::ColorSpace::SRGB)
           page.placements.each do |placed|
             Transforms::Blit.blit_with_extrude(
@@ -606,29 +852,74 @@ module Strata
             )
           end
           page_path = page_paths[page_idx]
-          write_image_atomic(page_path, canvas, options.format, options.quality)
-          emitted_abs << page_path
+          Util.write_image_atomic(
+            page_path,
+            canvas,
+            options.format,
+            options.quality,
+            quantize_colors: options.quantize_colors,
+            dither: options.dither?
+          )
 
+          if encode_comp_map = companions
+            page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
+              comp_canvas = Luster::Image.new(page.width, page.height, Luster::ColorSpace::SRGB)
+              page.placements.each do |placed|
+                next unless sprite_comps = encode_comp_map[placed.sprite.name]?
+                next unless comp_src = sprite_comps[suf]?
+                cropped_comp = crop_image_rect(comp_src, placed.sprite.bounds.crop)
+                Transforms::Blit.blit_with_extrude(
+                  comp_canvas,
+                  cropped_comp,
+                  placed.x,
+                  placed.y,
+                  extrude: extrude,
+                  rotated: placed.rotated
+                )
+              end
+              comp_quant = NORMAL_SUFFIX_REGEX.matches?(suf) ? nil : options.quantize_colors
+              Util.write_image_atomic(
+                comp_path,
+                comp_canvas,
+                options.format,
+                options.quality,
+                quantize_colors: comp_quant,
+                dither: options.dither?
+              )
+            end
+          end
+
+          dbg_path : String? = nil
           if options.debug_overlay?
             overlay = canvas.clone
             page.placements.each do |placed|
               rw = placed.rotated ? placed.sprite.image.height : placed.sprite.image.width
               rh = placed.rotated ? placed.sprite.image.width : placed.sprite.image.height
               if extrude > 0
-                draw_rect_outline(overlay, placed.x - extrude, placed.y - extrude, rw + 2 * extrude, rh + 2 * extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
+                Util.draw_rect_outline(overlay, placed.x - extrude, placed.y - extrude, rw + 2 * extrude, rh + 2 * extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
               end
-              draw_rect_outline(overlay, placed.x, placed.y, rw, rh, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
+              Util.draw_rect_outline(overlay, placed.x, placed.y, rw, rh, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
             end
-            dbg_path = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_debug.png"))
-            write_image_atomic(dbg_path, overlay, Luster::Format::PNG, 90)
-            debug_paths << dbg_path
-            emitted_abs << dbg_path
+            dbg = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_debug.png"))
+            Util.write_image_atomic(dbg, overlay, Luster::Format::PNG, 90)
+            dbg_path = dbg
+          end
+
+          {page_path, dbg_path}
+        end
+
+        debug_paths = [] of String
+        encoded_pages.each do |(page_path, dbg_path)|
+          emitted_abs << page_path
+          if dbg = dbg_path
+            debug_paths << dbg
+            emitted_abs << dbg
           end
         end
 
         resource_paths = [] of String
         tres_writes.each do |(tres_path, content)|
-          write_text_atomic(tres_path, content)
+          Util.write_text_atomic(tres_path, content)
           resource_paths << tres_path
           emitted_abs << tres_path
         end
@@ -649,7 +940,7 @@ module Strata
 
         manifest_path : String? = nil
         if options.emit_json?
-          write_text_atomic(manifest_abs, manifest.to_pretty_json)
+          Util.write_text_atomic(manifest_abs, manifest.to_pretty_json)
           manifest_path = manifest_abs
           emitted_abs << manifest_abs
         end
@@ -680,37 +971,9 @@ module Strata
           resource_paths: resource_paths,
           debug_paths: debug_paths,
           stale_files_removed: stale_removed,
-          warnings: warnings
+          warnings: warnings,
+          companion_paths: companion_paths
         )
-      end
-
-      private def self.draw_rect_outline(
-        image : Luster::Image,
-        x0 : Int32,
-        y0 : Int32,
-        w : Int32,
-        h : Int32,
-        r : Float32,
-        g : Float32,
-        b : Float32,
-        a : Float32,
-      ) : Nil
-        return if w <= 0 || h <= 0
-        x1 = x0 + w - 1
-        y1 = y0 + h - 1
-        iw = image.width
-        ih = image.height
-
-        (x0..x1).each do |x|
-          next if x < 0 || x >= iw
-          image.set_pixel(x, y0, r, g, b, a) if y0 >= 0 && y0 < ih
-          image.set_pixel(x, y1, r, g, b, a) if y1 >= 0 && y1 < ih
-        end
-        (y0..y1).each do |y|
-          next if y < 0 || y >= ih
-          image.set_pixel(x0, y, r, g, b, a) if x0 >= 0 && x0 < iw
-          image.set_pixel(x1, y, r, g, b, a) if x1 >= 0 && x1 < iw
-        end
       end
 
       private def self.layout_with_heuristic(
@@ -891,10 +1154,117 @@ module Strata
         vals
       end
 
+      private def self.merge_hash(auto_map : Hash(K, V), override_map : Hash(K, V)?) : Hash(K, V)? forall K, V
+        return override_map if auto_map.empty?
+        merged = auto_map.dup
+        if existing = override_map
+          existing.each { |key, val| merged[key] = val }
+        end
+        merged.empty? ? nil : merged
+      end
+
+      private def self.collect_aseprite_frame_metadata(
+        doc : Codec::Aseprite::Document,
+        frame_names : Array(String),
+        pivots : Hash(String, {Int32, Int32}),
+        user_data : Hash(String, String),
+      ) : Nil
+        return if doc.slices.empty?
+        full_bounds = Rect.new(0, 0, doc.width, doc.height)
+
+        frame_names.each_with_index do |frame_name, frame_idx|
+          doc.slices.each do |slice|
+            active_key : Codec::Aseprite::SliceKey? = nil
+            slice.keys.each do |key|
+              active_key = key if key.frame <= frame_idx
+            end
+            next unless active_key
+            next unless active_key.bounds == full_bounds || doc.slices.size == 1
+
+            if slice.has_pivot? && !pivots.has_key?(frame_name)
+              if (px = active_key.pivot_x) && (py = active_key.pivot_y)
+                pivots[frame_name] = {active_key.bounds.x + px, active_key.bounds.y + py}
+              end
+            end
+
+            if !user_data.has_key?(frame_name)
+              if ud = slice.user_data
+                user_data[frame_name] = ud
+              end
+            end
+          end
+        end
+      end
+
+      private def self.build_sprite_entry(
+        prep : PreparedSprite,
+        page_idx : Int32,
+        region : Rect,
+        rotated : Bool,
+        alias_of : String?,
+        options : PackOptions,
+        hulls_by_name : Hash(String, Transforms::Polygon::Hull),
+      ) : SpriteEntry
+        bounds = prep.bounds
+        pivot = options.pivots.try(&.[prep.name]?)
+        ud = options.user_data.try(&.[prep.name]?)
+        if hull = prep.hull
+          hulls_by_name[prep.name] = hull
+        end
+        SpriteEntry.new(
+          name: prep.name,
+          page: page_idx,
+          region: region,
+          orig_w: bounds.orig_w,
+          orig_h: bounds.orig_h,
+          margin_left: bounds.margin_left,
+          margin_top: bounds.margin_top,
+          trimmed: prep.trimmed,
+          rotated: rotated,
+          alias_of: alias_of,
+          pivot_x: pivot.try(&.[0]),
+          pivot_y: pivot.try(&.[1]),
+          user_data: ud,
+          polygon: prep.hull.try(&.vertices)
+        )
+      end
+
+      private def self.crop_image_rect(img : Luster::Image, rect : Rect) : Luster::Image
+        return img.clone if rect.x == 0 && rect.y == 0 && rect.w == img.width && rect.h == img.height
+        out = Luster::Image.new(rect.w, rect.h, img.color_space)
+        src_pix = img.pixels
+        dst_pix = out.pixels
+        src_w = img.width
+        row_bytes = rect.w * 4
+        y = 0
+        while y < rect.h
+          src_off = ((rect.y + y) * src_w + rect.x) * 4
+          dst_off = y * row_bytes
+          dst_pix[dst_off, row_bytes].copy_from(src_pix[src_off, row_bytes])
+          y += 1
+        end
+        out
+      end
+
       private def self.hash_image(image : Luster::Image) : String
         digest = Digest::SHA256.new
         digest.update("#{image.width}x#{image.height}:")
         digest.update(image.pixels.to_unsafe_bytes)
+        digest.final.hexstring
+      end
+
+      private def self.hash_image_with_companions(
+        image : Luster::Image,
+        companions : Hash(String, Luster::Image),
+      ) : String
+        digest = Digest::SHA256.new
+        digest.update("#{image.width}x#{image.height}:")
+        digest.update(image.pixels.to_unsafe_bytes)
+        companions.keys.sort!.each do |suf|
+          comp = companions[suf]
+          digest.update("|#{suf}:#{comp.width}x#{comp.height}:")
+          digest.update(comp.pixels.to_unsafe_bytes)
+        end
         digest.final.hexstring
       end
 
@@ -916,56 +1286,22 @@ module Strata
         Path[abs_path].relative_to(root_abs).to_s.tr("\\", "/")
       end
 
-      private def self.resolve_atlas_tres_path(output_dir : String, entry_name : String, preserve_subdirs : Bool) : String
+      private def self.resolve_atlas_resource_path(
+        output_dir : String,
+        entry_name : String,
+        preserve_subdirs : Bool,
+        ext : String = ".tres",
+      ) : String
         if preserve_subdirs
           rel = entry_name.tr("\\", "/").lstrip('/')
           segments = rel.split('/')
           if segments.empty? || segments.any? { |seg| seg.empty? || seg == "." || seg == ".." }
             raise ValidationError.new("Invalid sprite name '#{entry_name}' for preserve_subdirs")
           end
-          File.expand_path(File.join(output_dir, "#{rel}.tres"))
+          File.expand_path(File.join(output_dir, "#{rel}#{ext}"))
         else
           safe_name = entry_name.tr("/\\", "_")
-          File.expand_path(File.join(output_dir, "#{safe_name}.tres"))
-        end
-      end
-
-      private def self.collect_images(dir : String, recursive : Bool, out_files : Array(String)) : Nil
-        Dir.children(dir).sort!.each do |entry|
-          next if entry.starts_with?('.')
-          full = File.join(dir, entry)
-          next if File.symlink?(full)
-          if File.directory?(full)
-            collect_images(full, recursive, out_files) if recursive
-          elsif File.file?(full) && IMAGE_EXTS.includes?(File.extname(entry).downcase)
-            out_files << full
-          end
-        end
-      end
-
-      private def self.write_image_atomic(path : String, image : Luster::Image, format : Luster::Format, quality : Int32) : Nil
-        dir = File.dirname(path)
-        Strata.mkdir_p(dir)
-        tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-        begin
-          Luster.write(tmp, image, format: format, quality: quality)
-          File.rename(tmp, path)
-        rescue ex
-          File.delete(tmp) if File.file?(tmp)
-          raise ex
-        end
-      end
-
-      private def self.write_text_atomic(path : String, content : String) : Nil
-        dir = File.dirname(path)
-        Strata.mkdir_p(dir)
-        tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-        begin
-          File.write(tmp, content)
-          File.rename(tmp, path)
-        rescue ex
-          File.delete(tmp) if File.file?(tmp)
-          raise ex
+          File.expand_path(File.join(output_dir, "#{safe_name}#{ext}"))
         end
       end
     end

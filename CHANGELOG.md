@@ -4,6 +4,21 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+### Added
+* **Indexed 8-bit PNG Quantization (`Transforms::Quantize`):**
+  * Added exact palette preservation (`<= 256` colors), Median-Cut palette quantization, and Floyd-Steinberg dithering via `CrImage::Paletted` (`PLTE` + `tRNS`), wired into `Util.write_image_atomic`, `Cooker`, `Packer`, `TileSet`, and `--quantize` / `--no-dither` CLI flags.
+* **Convex Polygon Overdraw Hulls & `Polygon2D` `.tscn` Emission (`Transforms::Polygon` & `Godot::AtlasEmitter`):**
+  * Added Monotone Chain convex hull computation with enclosing minimum-area edge-extension simplification (`max_vertices`), persisted `SpriteEntry#polygon`, and added Godot 4 `Polygon2D` `.tscn` generation (`emit_godot_polygon_mesh`, `--godot-polygon-mesh`, `--polygon-max-vertices`).
+* **Companion Atlases (`_n` / `_s`) & `CanvasTexture` `.tres`:**
+  * Added companion map discovery and aligned crop/extrude co-packing in `Packer.pack_files` and `Packer.pack` (skipping PNG quantization on normal maps and including companion hashes in deduplication keys), plus `AtlasEmitter.emit_canvas_texture` (`emit_godot_canvas_texture`, `--companion-suffix`, `--godot-canvas-texture`).
+* **Per-Sprite Pivots & Aseprite Upgrades (`Codec::Aseprite`):**
+  * Added `0x2020` User Data parsing onto `Layer`, `Tag`, and `Slice`, persisted `pivot_x` / `pivot_y` / `user_data` in `SpriteEntry` / `PackManifest`, implemented non-separable HSL blend modes (`Hue`, `Saturation`, `Color`, `Luminosity`), added `0x2008` + `0x2023` external tileset resolution with cycle guards, and added multi-file `.aseprite` tag namespacing (`<stem>/<tag>`) in `Packer.pack_files` / `pack_directory`.
+
+### Changed
+* **Performance & Deduplication Audit:** Reduced unnecessary intermediate allocations, extracted `Strata::Util` shared atomic I/O helpers, and deduplicated `Packer.pack_files` / `Packer.pack_directory` workflows.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

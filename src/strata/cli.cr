@@ -106,6 +106,8 @@ module Strata
         opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
         opts.on("--format FMT", "Output format: png, webp, jpg, or tga") { |v| opts_cfg.format = Strata.parse_output_format(v) }
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
+        opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
+        opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
         opts.on("--max-size PX", "Maximum width/height") { |v| opts_cfg.max_size = v.to_i32 }
         opts.on("--width PX", "Target width") { |v| opts_cfg.width = v.to_i32 }
         opts.on("--height PX", "Target height") { |v| opts_cfg.height = v.to_i32 }
@@ -188,6 +190,7 @@ module Strata
       group_by_dir = false
       only_layers = [] of String
       exclude_layers = [] of String
+      companion_suffixes = [] of String
       include_hidden = false
       extract_slices = false
       json_output = false
@@ -215,9 +218,15 @@ module Strata
         opts.on("--pot", "Snap page dimensions up to power-of-two") { opts_cfg.pot = true }
         opts.on("--format FMT", "Page image format: png, webp, jpg, or tga (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
+        opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
+        opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
+        opts.on("--companion-suffix SUFFIX", "Companion map suffix to co-pack (e.g. _n, _s; repeatable)") { |v| companion_suffixes << v }
         opts.on("--res-root PATH", "Godot 4 res:// root for .tres emission") { |v| opts_cfg.res_root = v }
         opts.on("--godot-atlas", "Emit per-sprite Godot 4 AtlasTexture .tres") { opts_cfg.emit_godot_atlas = true }
         opts.on("--godot-frames", "Emit Godot 4 SpriteFrames .tres") { opts_cfg.emit_godot_sprite_frames = true }
+        opts.on("--godot-canvas-texture", "Emit Godot 4 CanvasTexture .tres linking companion maps") { opts_cfg.emit_godot_canvas_texture = true }
+        opts.on("--godot-polygon-mesh", "Emit Godot 4 Polygon2D .tscn overdraw meshes") { opts_cfg.emit_godot_polygon_mesh = true }
+        opts.on("--polygon-max-vertices N", "Max vertices per convex polygon hull (default: 8)") { |v| opts_cfg.polygon_max_vertices = v.to_i32 }
         opts.on("--godot-filter-clip", "Set filter_clip = true on emitted Godot 4 AtlasTexture resources") { opts_cfg.godot_filter_clip = true }
         opts.on("--anim-config PATH", "JSON animation config (per-animation fps, loop, frame_durations)") { |v| opts_cfg.animation_configs = Godot::AtlasEmitter.load_animation_configs(v) }
         opts.on("--nine-slice-config PATH", "JSON 9-slice margin config for Godot StyleBoxTexture .tres") { |v| opts_cfg.nine_slice_configs = Godot::AtlasEmitter.load_nine_slice_configs(v) }
@@ -255,6 +264,7 @@ module Strata
       dest = out_dir
       raise ValidationError.new("strata pack requires -o / --output") unless dest
       opts_cfg.output_dir = dest
+      opts_cfg.companion_suffixes = companion_suffixes unless companion_suffixes.empty?
 
       if File.file?(sources[0])
         raise ValidationError.new("--group-by-dir requires a source directory, not a file") if group_by_dir
@@ -393,6 +403,8 @@ module Strata
         opts.on("--pot", "Snap tileset texture dimensions up to power-of-two") { opts_cfg.pot = true }
         opts.on("--format FMT", "Output image format: png, webp, jpg, or tga (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
+        opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
+        opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
         opts.on("--res-root PATH", "Godot 4 res:// root for .tres emission") { |v| opts_cfg.res_root = v }
         opts.on("--godot-tileset", "Emit or merge Godot 4 TileSet .tres (<name>.tres)") { opts_cfg.emit_godot_tileset = true }
         opts.on("--godot-atlas-source", "Emit or merge Godot 4 TileSetAtlasSource .tres (<name>_source.tres)") { opts_cfg.emit_godot_atlas_source = true }

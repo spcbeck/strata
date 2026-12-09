@@ -1,7 +1,7 @@
 require "json"
 require "luster"
-require "random/secure"
 require "./geometry"
+require "./util"
 require "./codec/aseprite"
 require "./parallel"
 require "./transforms/trim"
@@ -40,6 +40,8 @@ module Strata
     property shadow_blur : Float64
     property shadow_color : String
     property? shadow_expand : Bool
+    property quantize_colors : Int32?
+    property? dither : Bool
 
     def initialize(
       @format : Luster::Format = Luster::Format::PNG,
@@ -72,6 +74,8 @@ module Strata
       @shadow_blur : Float64 = 0.0,
       @shadow_color : String = "#00000080",
       @shadow_expand : Bool = true,
+      @quantize_colors : Int32? = nil,
+      @dither : Bool = true,
     )
       @filter = filter.is_a?(Transforms::Resize::Filter) ? filter : Transforms::Resize::Filter.parse(filter)
       @pot_mode = pot_mode.is_a?(Transforms::Resize::PotMode) ? pot_mode : Transforms::Resize::PotMode.parse(pot_mode)
@@ -239,7 +243,14 @@ module Strata
             end
       cooked = cook_image(img, options)
 
-      write_atomic(output_path, cooked, options.format, options.quality)
+      Util.write_image_atomic(
+        output_path,
+        cooked,
+        options.format,
+        options.quality,
+        quantize_colors: options.quantize_colors,
+        dither: options.dither?
+      )
       info = Luster.inspect_file(output_path)
       metrics = Transforms::Trim.analyze(
         cooked,
@@ -264,7 +275,7 @@ module Strata
       raise ValidationError.new("Source directory does not exist: #{source_dir}") unless Dir.exists?(source_dir)
 
       files = [] of String
-      collect_images(source_dir, recursive, files)
+      Util.collect_files(source_dir, IMAGE_EXTS, recursive, files)
       files.sort!
       raise ValidationError.new("No sprite images found in '#{source_dir}'") if files.empty?
 
@@ -279,32 +290,6 @@ module Strata
         dest_dir = rel_dir == "." ? out_abs : File.join(out_abs, rel_dir)
         dest_path = File.join(dest_dir, "#{stem}#{ext}")
         cook_file(input_path, dest_path, options)
-      end
-    end
-
-    private def self.collect_images(dir : String, recursive : Bool, out_files : Array(String)) : Nil
-      Dir.children(dir).sort!.each do |entry|
-        next if entry.starts_with?('.')
-        full = File.join(dir, entry)
-        next if File.symlink?(full)
-        if File.directory?(full)
-          collect_images(full, recursive, out_files) if recursive
-        elsif File.file?(full) && IMAGE_EXTS.includes?(File.extname(entry).downcase)
-          out_files << full
-        end
-      end
-    end
-
-    private def self.write_atomic(path : String, image : Luster::Image, format : Luster::Format, quality : Int32) : Nil
-      dir = File.dirname(path)
-      Strata.mkdir_p(dir) unless dir.empty? || dir == "."
-      tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-      begin
-        Luster.write(tmp, image, format: format, quality: quality)
-        File.rename(tmp, path)
-      rescue ex
-        File.delete(tmp) if File.file?(tmp)
-        raise ex
       end
     end
   end

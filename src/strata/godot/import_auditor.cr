@@ -18,12 +18,12 @@ module Strata
         height : Int32? = nil,
         is_atlas : Bool = false,
         expect_premultiplied : Bool? = nil,
+        parsed_import : ParsedImport? = nil,
       ) : Array(Checker::Issue)
         issues = [] of Checker::Issue
         import_path = "#{image_path}.import"
-        return issues unless File.file?(import_path)
-
-        parsed = parse(File.read(import_path))
+        parsed = parsed_import || (File.file?(import_path) ? parse(File.read(import_path)) : nil)
+        return issues unless parsed
 
         if parsed.param("mipmaps/generate") == "true"
           issues << Checker::Issue.new(

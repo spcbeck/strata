@@ -1,6 +1,7 @@
 require "json"
 require "luster"
 require "./geometry"
+require "./util"
 require "./parallel"
 require "./transforms/trim"
 require "./godot/import_auditor"
@@ -275,11 +276,15 @@ module Strata
                         config.forbid_unused_alpha? ||
                         config.forbid_fully_transparent? ||
                         config.forbid_semitransparent?
-        needs_import_audit = config.target == Target::Godot4 && File.file?("#{path}.import")
+        import_path = "#{path}.import"
+        parsed_import = if config.target == Target::Godot4 && File.file?(import_path)
+                          Godot::ImportAuditor.parse(File.read(import_path))
+                        end
+        needs_alpha_for_import = !parsed_import.nil? && parsed_import.param("process/fix_alpha_border") == "false"
         skip_decode = info.format.jpeg? && !needs_metrics
 
         uses_transparency = info.format.jpeg? ? false : info.has_alpha?
-        if !skip_decode && (needs_metrics || needs_import_audit)
+        if !skip_decode && (needs_metrics || needs_alpha_for_import)
           img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
           metrics = Transforms::Trim.analyze(img, file_size: info.file_size, has_alpha_channel: info.has_alpha?)
           uses_transparency = metrics.uses_transparency?
@@ -309,7 +314,7 @@ module Strata
           end
         end
 
-        if needs_import_audit
+        if parsed_import
           issues.concat(
             Godot::ImportAuditor.audit(
               path,
@@ -318,7 +323,8 @@ module Strata
               width: info.width,
               height: info.height,
               is_atlas: config.is_atlas?,
-              expect_premultiplied: config.expect_premultiplied
+              expect_premultiplied: config.expect_premultiplied,
+              parsed_import: parsed_import
             )
           )
         end
@@ -332,7 +338,7 @@ module Strata
       files = [] of String
       paths.each do |path|
         if File.directory?(path)
-          walk_images(path, files)
+          Util.collect_files(path, IMAGE_EXTS, true, files)
         elsif File.file?(path)
           files << path
         else
@@ -341,19 +347,6 @@ module Strata
       end
       files.uniq!.sort!
       files
-    end
-
-    private def self.walk_images(dir : String, out_files : Array(String)) : Nil
-      Dir.children(dir).sort!.each do |entry|
-        next if entry.starts_with?('.')
-        full = File.join(dir, entry)
-        next if File.symlink?(full)
-        if File.directory?(full)
-          walk_images(full, out_files)
-        elsif File.file?(full) && IMAGE_EXTS.includes?(File.extname(entry).downcase)
-          out_files << full
-        end
-      end
     end
   end
 end

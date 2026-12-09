@@ -101,9 +101,7 @@ module Strata
           i += 1
         end
         @free_rects.truncate(0, n)
-        @free_rects.concat(added)
-
-        prune_free_list
+        prune_added_and_append(added)
         {node, best_rotated}
       end
 
@@ -158,28 +156,41 @@ module Strata
         true
       end
 
-      private def prune_free_list : Nil
-        n = @free_rects.size
+      private def prune_added_and_append(added : Array(Rect)) : Nil
+        return if added.empty?
+
+        kept = [] of Rect
+        added.each do |cand|
+          contained = @free_rects.any?(&.contains?(cand))
+          kept << cand unless contained
+        end
+
+        n = kept.size
         i = 0
         while i < n
           j = i + 1
           removed_i = false
           while j < n
-            if @free_rects[j].contains?(@free_rects[i])
+            if kept[j].contains?(kept[i])
               n -= 1
-              @free_rects[i] = @free_rects[n] if i < n
+              kept[i] = kept[n] if i < n
               removed_i = true
               break
-            elsif @free_rects[i].contains?(@free_rects[j])
+            elsif kept[i].contains?(kept[j])
               n -= 1
-              @free_rects[j] = @free_rects[n] if j < n
+              kept[j] = kept[n] if j < n
               next
             end
             j += 1
           end
           i += 1 unless removed_i
         end
-        @free_rects.truncate(0, n)
+
+        i = 0
+        while i < n
+          @free_rects << kept[i]
+          i += 1
+        end
       end
     end
   end
