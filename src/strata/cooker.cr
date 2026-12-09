@@ -2,6 +2,7 @@ require "json"
 require "luster"
 require "random/secure"
 require "./geometry"
+require "./codec/aseprite"
 require "./parallel"
 require "./transforms/trim"
 require "./transforms/resize"
@@ -73,7 +74,7 @@ module Strata
 
   # Cooks individual 2D sprites and UI textures (trim, resize, bleed, POT, margin, premul, PNG/WebP).
   module Cooker
-    IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga"}
+    IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga", ".ase", ".aseprite"}
 
     def self.cook_image(image : Luster::Image, options : CookOptions) : Luster::Image
       raise ValidationError.new("margin must be >= 0 (got #{options.margin})") if options.margin < 0
@@ -122,10 +123,31 @@ module Strata
       cur
     end
 
-    def self.cook_file(input_path : String, output_path : String, options : CookOptions = CookOptions.new) : CookResult
+    def self.cook_file(
+      input_path : String,
+      output_path : String,
+      options : CookOptions = CookOptions.new,
+      frame : Int32 = 0,
+      only_layers : Array(String)? = nil,
+      exclude_layers : Array(String)? = nil,
+      include_hidden : Bool = false,
+    ) : CookResult
       Strata.validate_output_format!(options.format)
       raise ValidationError.new("Input sprite not found: #{input_path}") unless File.file?(input_path)
-      img = Luster.read(input_path, color_space: Luster::ColorSpace::SRGB)
+      img = if Codec::Aseprite.aseprite_file?(input_path)
+              doc = Codec::Aseprite.read(
+                input_path,
+                only_layers: only_layers,
+                exclude_layers: exclude_layers,
+                include_hidden: include_hidden
+              )
+              if frame < 0 || frame >= doc.frames.size
+                raise ValidationError.new("Requested frame #{frame} out of range for '#{input_path}' (0..#{doc.frames.size - 1})")
+              end
+              doc.frames[frame].image
+            else
+              Luster.read(input_path, color_space: Luster::ColorSpace::SRGB)
+            end
       cooked = cook_image(img, options)
 
       write_atomic(output_path, cooked, options.format, options.quality)

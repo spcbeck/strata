@@ -1,5 +1,6 @@
 require "luster"
 require "random/secure"
+require "../codec/aseprite"
 
 module Strata
   module Transforms
@@ -74,6 +75,9 @@ module Strata
         options : SliceOptions,
         format : Luster::Format = Luster::Format::PNG,
         quality : Int32 = 90,
+        only_layers : Array(String)? = nil,
+        exclude_layers : Array(String)? = nil,
+        include_hidden : Bool = false,
       ) : Array(String)
         Strata.validate_output_format!(format)
         raise ValidationError.new("Input spritesheet not found: #{input_path}") unless File.file?(input_path)
@@ -83,8 +87,34 @@ module Strata
           effective_opts.prefix = File.basename(input_path, File.extname(input_path))
         end
 
-        img = Luster.read(input_path, color_space: Luster::ColorSpace::SRGB)
-        frames = slice_image(img, effective_opts)
+        frames = if Codec::Aseprite.aseprite_file?(input_path)
+                   doc = Codec::Aseprite.read(
+                     input_path,
+                     only_layers: only_layers,
+                     exclude_layers: exclude_layers,
+                     include_hidden: include_hidden
+                   )
+                   base = effective_opts.prefix || "frame"
+                   pad_width = Math.max(2, doc.frames.size.to_s.size)
+                   extracted = [] of {String, Luster::Image}
+                   doc.frames.each_with_index do |frame, idx|
+                     if !effective_opts.skip_empty? || cell_has_pixels?(
+                          frame.image.pixels,
+                          frame.image.width,
+                          0,
+                          0,
+                          frame.image.width,
+                          frame.image.height,
+                          effective_opts.alpha_threshold
+                        )
+                       extracted << {"#{base}_#{idx.to_s.rjust(pad_width, '0')}", frame.image}
+                     end
+                   end
+                   extracted
+                 else
+                   img = Luster.read(input_path, color_space: Luster::ColorSpace::SRGB)
+                   slice_image(img, effective_opts)
+                 end
 
         out_abs = File.expand_path(output_dir)
         Strata.mkdir_p(out_abs)

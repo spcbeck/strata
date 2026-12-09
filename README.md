@@ -22,10 +22,11 @@ SHARDS_OVERRIDE=shard.override.yml shards install
 
 | Command | Purpose |
 | :--- | :--- |
-| `strata inspect` | Analyze sprite dimensions, transparency, trim bounds, and wasted margin |
-| `strata cook` | Process single sprites or directory trees (trim, scale, resize, bleed, POT pad/stretch, margin, premultiply alpha) |
-| `strata pack` | Pack sprites into compact multi-page MaxRects atlases with deduplication, JSON manifest, debug overlays, and Godot 4 `.tres` |
-| `strata slice` | Slice uniform grid or strip spritesheets into individual frame images |
+| `strata inspect` | Analyze sprite dimensions, transparency, trim bounds, wasted margin, or `.ase`/`.aseprite` metadata |
+| `strata cook` | Process single sprites, `.aseprite` frames, or directory trees (trim, scale, resize, bleed, POT pad/stretch, margin, premultiply alpha) |
+| `strata pack` | Pack sprites, sheets, or `.aseprite` animations/slices into MaxRects atlases with deduplication, JSON manifest, debug overlays, and Godot 4 `.tres` |
+| `strata slice` | Slice uniform grid/strip spritesheets or `.aseprite` animations into individual frame images |
+| `strata tileset` | Cook extruded grid or `.aseprite` tilesets + non-destructive Godot 4 `TileSet` / `TileSetAtlasSource` `.tres` |
 | `strata check` | Audit 2D sprite budgets, atlas manifest integrity/fill ratios, and Godot 4 2D `.import` sidecars |
 
 Exit codes: `0` on success, `1` on validation/argument/IO error, `2` on check failure.
@@ -41,14 +42,20 @@ strata cook raw/ui -o cooked/ui --trim --bleed --jobs 8
 # Slice a grid spritesheet into frames (skipping empty cells)
 strata slice raw/hero_sheet.png -o raw/hero --tile-width 64 --tile-height 64 --margin 1 --spacing 2
 
+# Cook an extruded uniform-grid tileset and non-destructively update Godot 4 TileSet .tres
+strata tileset raw/terrain_sheet.png -o cooked/tilesets --tile-width 16 --tile-height 16 \
+  --extrude 2 --res-root ./game --godot-tileset --godot-atlas-source
+
 # Pack sprites into compact MaxRects atlas + Godot 4 AtlasTexture / SpriteFrames / StyleBoxTexture .tres
 strata pack raw/sprites -o cooked/ui_atlas --res-root ./game \
   --trim --bleed --extrude 2 --pot --clean-stale \
   --godot-atlas --godot-frames --godot-filter-clip --anim-config anims.json --nine-slice-config panels.json
 
-# Pack each top-level subfolder into its own atlas, or slice & pack a spritesheet directly
+# Pack each top-level subfolder into its own atlas, slice & pack a spritesheet, or pack an .aseprite file directly
 strata pack raw/art_packs -o cooked/atlases --group-by-dir --pot
 strata pack raw/hero_sheet.png -o cooked/hero --columns 4 --rows 1 --res-root ./game --godot-frames
+strata pack raw/hero.aseprite -o cooked/hero --res-root ./game --godot-frames --extrude 1
+strata pack raw/ui_panels.aseprite -o cooked/ui --extract-slices --res-root ./game --godot-atlas
 
 # Audit 2D sprite budgets, atlas manifests, and Godot 4 .import sidecars
 strata check assets/textures/portraits --max-size 1024 --forbid-unused-alpha --require-lossless --target godot4

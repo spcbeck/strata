@@ -3,6 +3,7 @@ require "json"
 require "luster"
 require "random/secure"
 require "../geometry"
+require "../codec/aseprite"
 require "../parallel"
 require "../transforms/trim"
 require "../transforms/resize"
@@ -171,7 +172,7 @@ module Strata
     # Packs multiple sprites into tight multi-page MaxRects texture atlases with optional
     # alpha-trimming, alpha-bleeding, edge extrusion, JSON manifest, and Godot 4 `.tres` outputs.
     module Packer
-      IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga"}
+      IMAGE_EXTS = Set{".png", ".webp", ".jpg", ".jpeg", ".tga", ".ase", ".aseprite"}
 
       def self.read_manifest(path : String) : PackManifest?
         return unless File.file?(path)
@@ -189,12 +190,25 @@ module Strata
         raise PackError.new("No sprite images found in '#{source_dir}'") if files.empty?
 
         expanded_root = File.expand_path(source_dir)
-        inputs = Parallel.map(files, jobs: options.jobs) do |path|
+        per_file_inputs = Parallel.map(files, jobs: options.jobs) do |path|
           rel = Path[File.expand_path(path)].relative_to(expanded_root).to_s.gsub('\\', '/')
           stem = rel.sub(/\.[^.\/]+\z/, "")
-          img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
-          {stem, img}
+          if Codec::Aseprite.aseprite_file?(path)
+            doc = Codec::Aseprite.read(path)
+            if doc.frames.size == 1
+              [{stem, doc.frames[0].image}]
+            else
+              pad_w = Math.max(2, doc.frames.size.to_s.size)
+              doc.frames.map_with_index do |frame, idx|
+                {"#{stem}_#{idx.to_s.rjust(pad_w, '0')}", frame.image}
+              end
+            end
+          else
+            img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
+            [{stem, img}]
+          end
         end
+        inputs = per_file_inputs.flatten
 
         pack(inputs, options)
       rescue ex : Luster::Error
@@ -259,7 +273,79 @@ module Strata
         results
       end
 
-      def self.pack(inputs : Array({String, Luster::Image}), options : PackOptions) : PackResult
+      def self.pack_aseprite(
+        aseprite_path : String,
+        options : PackOptions,
+        only_layers : Array(String)? = nil,
+        exclude_layers : Array(String)? = nil,
+        include_hidden : Bool = false,
+        extract_slices : Bool = false,
+        prefix : String? = nil,
+      ) : PackResult
+        raise ValidationError.new("Input Aseprite file not found: #{aseprite_path}") unless File.file?(aseprite_path)
+        doc = Codec::Aseprite.read(
+          aseprite_path,
+          only_layers: only_layers,
+          exclude_layers: exclude_layers,
+          include_hidden: include_hidden
+        )
+        effective_opts = options
+
+        if extract_slices
+          inputs, auto_nine_slices = doc.extract_slice_images
+          merged_ns = auto_nine_slices.dup
+          if existing_ns = options.nine_slice_configs
+            existing_ns.each { |key, val| merged_ns[key] = val }
+          end
+          effective_opts.nine_slice_configs = merged_ns unless merged_ns.empty?
+          return pack(inputs, effective_opts)
+        end
+
+        base = prefix || File.basename(aseprite_path, File.extname(aseprite_path))
+        frame_names = if doc.frames.size == 1 && doc.tags.empty?
+                        [base]
+                      else
+                        pad_w = Math.max(2, doc.frames.size.to_s.size)
+                        doc.frames.map_with_index do |_frame, idx|
+                          "#{base}_#{idx.to_s.rjust(pad_w, '0')}"
+                        end
+                      end
+
+        inputs = doc.frames.map_with_index { |frame, idx| {frame_names[idx], frame.image} }
+        exp_anims, auto_anim_configs = doc.build_animations(frame_names, default_fps: options.fps)
+
+        merged_anims = auto_anim_configs.dup
+        if existing_anims = options.animation_configs
+          existing_anims.each { |key, val| merged_anims[key] = val }
+        end
+        effective_opts.animation_configs = merged_anims unless merged_anims.empty?
+
+        if doc.frames.size == 1 && !doc.slices.empty?
+          full_bounds = Rect.new(0, 0, doc.width, doc.height)
+          existing_ns = effective_opts.nine_slice_configs
+          merged_ns = existing_ns ? existing_ns.dup : {} of String => Godot::AtlasEmitter::NineSliceConfig
+          unless merged_ns.has_key?(frame_names[0])
+            doc.slices.each do |slice|
+              next unless slice.nine_patch?
+              key = slice.primary_key
+              next unless key && key.frame == 0 && key.bounds == full_bounds
+              if ns_cfg = key.nine_slice_config
+                merged_ns[frame_names[0]] = ns_cfg
+                break
+              end
+            end
+          end
+          effective_opts.nine_slice_configs = merged_ns unless merged_ns.empty?
+        end
+
+        pack(inputs, effective_opts, explicit_animations: exp_anims)
+      end
+
+      def self.pack(
+        inputs : Array({String, Luster::Image}),
+        options : PackOptions,
+        explicit_animations : Hash(String, Array(String))? = nil,
+      ) : PackResult
         Strata.validate_output_format!(options.format)
         raise PackError.new("Cannot pack empty sprite list") if inputs.empty?
         raise ValidationError.new("max_width and max_height must be > 0") if options.max_width <= 0 || options.max_height <= 0
@@ -482,7 +568,18 @@ module Strata
             end
 
             if frames_path
-              anims = Godot::AtlasEmitter.detect_animations(sprite_entries)
+              anims = if explicit = explicit_animations
+                        by_name = sprite_entries.index_by(&.name)
+                        resolved = {} of String => Array(SpriteEntry)
+                        explicit.each do |anim_name, ref_names|
+                          resolved[anim_name] = ref_names.map do |sprite_name|
+                            by_name[sprite_name]? || raise PackError.new("Animation '#{anim_name}' references missing sprite '#{sprite_name}'")
+                          end
+                        end
+                        resolved
+                      else
+                        Godot::AtlasEmitter.detect_animations(sprite_entries)
+                      end
               frames_tres = Godot::AtlasEmitter.emit_sprite_frames(
                 page_res_paths,
                 anims,

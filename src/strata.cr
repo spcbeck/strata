@@ -3,20 +3,23 @@ require "luster"
 require "./strata/errors"
 require "./strata/parallel"
 require "./strata/geometry"
+require "./strata/codec/aseprite"
 require "./strata/transforms/trim"
 require "./strata/transforms/resize"
 require "./strata/transforms/blit"
 require "./strata/transforms/slice"
 require "./strata/atlas/max_rects"
 require "./strata/godot/atlas_emitter"
+require "./strata/godot/tileset_emitter"
 require "./strata/atlas/packer"
+require "./strata/atlas/tileset"
 require "./strata/cooker"
 require "./strata/godot/import_auditor"
 require "./strata/checker"
 
 # Crystal 2D sprite, UI art, and MaxRects texture atlas pipeline library and CLI.
 module Strata
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
 
   alias Severity = Luster::Severity
   alias Target = Luster::Target

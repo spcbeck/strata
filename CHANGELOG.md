@@ -4,6 +4,14 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+### Added
+* **TileSets (`Atlas::TileSet` & `Godot::TileSetEmitter`):**
+  * Extruded uniform-grid tileset cooker (`Atlas::TileSet`, `strata tileset`) with per-tile edge extrusion (`margins`/`separation` gutters) and non-destructive Godot 4 `TileSet` / `TileSetAtlasSource` `.tres` merging (`Godot::TileSetEmitter`).
+* **Aseprite (`Codec::Aseprite`):**
+  * Pure-Crystal `.ase` / `.aseprite` reader & compositor (`Strata::Codec::Aseprite`) supporting RGBA, 8-bit Indexed, 16-bit Grayscale, layer groups, blend modes, linked cels, animation tags (`SpriteFrames` loops & per-frame durations), 9-patch slice extraction (`StyleBoxTexture`), and embedded Aseprite tilesets/tilemaps across `inspect`, `cook`, `slice`, `pack`, and `tileset` (`Packer.pack_aseprite`, `TileSet.pack_aseprite`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Breaking Changes
