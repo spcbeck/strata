@@ -86,6 +86,38 @@ module Strata
         end
       end
 
+      enum FitMode
+        Stretch
+        Cover
+        Contain
+
+        def self.parse(str : String) : FitMode
+          case str.strip.downcase
+          when "stretch"               then Stretch
+          when "cover", "crop", "fill" then Cover
+          when "contain", "pad", "fit" then Contain
+          else
+            raise ValidationError.new("Unsupported fit mode '#{str}' (expected stretch, cover, or contain)")
+          end
+        end
+
+        def label : String
+          case self
+          in Stretch then "stretch"
+          in Cover   then "cover"
+          in Contain then "contain"
+          end
+        end
+
+        def to_json(json : JSON::Builder) : Nil
+          json.string(label)
+        end
+
+        def self.new(pull : JSON::PullParser) : self
+          parse(pull.read_string)
+        end
+      end
+
       def self.call(
         image : Luster::Image,
         width : Int32? = nil,
@@ -98,9 +130,11 @@ module Strata
         alpha_threshold : Float32 = 0.0_f32,
         scale : Float64? = nil,
         pot_mode : PotMode | String = PotMode::Stretch,
+        fit_mode : FitMode | String = FitMode::Stretch,
       ) : Luster::Image
         resolved_filter = filter.is_a?(Filter) ? filter : Filter.parse(filter)
         resolved_pot_mode = pot_mode.is_a?(PotMode) ? pot_mode : PotMode.parse(pot_mode)
+        resolved_fit_mode = fit_mode.is_a?(FitMode) ? fit_mode : FitMode.parse(fit_mode)
         if sc = scale
           raise ValidationError.new("scale must be positive (got #{sc})") if sc <= 0.0
         end
@@ -128,16 +162,19 @@ module Strata
           end
         end
 
-        resized = if resolved_filter.nearest?
-                    nearest(src, dst_w, dst_h)
-                  else
-                    Luster::Transforms::Resize.call(
+        resized = if width && height && !resolved_fit_mode.stretch?
+                    apply_fit(
                       src,
-                      width: dst_w,
-                      height: dst_h,
-                      filter: resolved_filter.to_luster_filter,
-                      bleed: false
+                      dst_w,
+                      dst_h,
+                      resolved_fit_mode,
+                      resolved_filter,
+                      bleed: bleed && !(pot && !resolved_pot_mode.stretch?),
+                      bleed_radius: bleed_radius,
+                      alpha_threshold: alpha_threshold
                     )
+                  else
+                    resize_to(src, dst_w, dst_h, resolved_filter)
                   end
 
         if pot && !resolved_pot_mode.stretch?
@@ -154,6 +191,53 @@ module Strata
         resized
       rescue ex : Luster::Error
         raise ValidationError.new(ex.message || "2D resize failed")
+      end
+
+      private def self.resize_to(src : Luster::Image, dst_w : Int32, dst_h : Int32, filter : Filter) : Luster::Image
+        if filter.nearest?
+          nearest(src, dst_w, dst_h)
+        else
+          Luster::Transforms::Resize.call(
+            src,
+            width: dst_w,
+            height: dst_h,
+            filter: filter.to_luster_filter,
+            bleed: false
+          )
+        end
+      end
+
+      private def self.apply_fit(
+        src : Luster::Image,
+        dst_w : Int32,
+        dst_h : Int32,
+        fit_mode : FitMode,
+        filter : Filter,
+        bleed : Bool,
+        bleed_radius : Int32,
+        alpha_threshold : Float32,
+      ) : Luster::Image
+        case fit_mode
+        in .stretch?
+          resize_to(src, dst_w, dst_h, filter)
+        in .cover?
+          factor = Math.max(dst_w.to_f64 / src.width.to_f64, dst_h.to_f64 / src.height.to_f64)
+          scaled_w = Math.max(dst_w, (src.width.to_f64 * factor).round.to_i32)
+          scaled_h = Math.max(dst_h, (src.height.to_f64 * factor).round.to_i32)
+          scaled = resize_to(src, scaled_w, scaled_h, filter)
+          crop_x = (scaled_w - dst_w) // 2
+          crop_y = (scaled_h - dst_h) // 2
+          pad_canvas(scaled, dst_w, dst_h, -crop_x, -crop_y)
+        in .contain?
+          factor = Math.min(dst_w.to_f64 / src.width.to_f64, dst_h.to_f64 / src.height.to_f64)
+          scaled_w = Math.min(dst_w, Math.max(1, (src.width.to_f64 * factor).round.to_i32))
+          scaled_h = Math.min(dst_h, Math.max(1, (src.height.to_f64 * factor).round.to_i32))
+          scaled = resize_to(src, scaled_w, scaled_h, filter)
+          ox = (dst_w - scaled_w) // 2
+          oy = (dst_h - scaled_h) // 2
+          padded = pad_canvas(scaled, dst_w, dst_h, ox, oy)
+          bleed ? Luster::Transforms::Bleed.call(padded, radius: bleed_radius, alpha_threshold: alpha_threshold) : padded
+        end
       end
 
       def self.pad_canvas(

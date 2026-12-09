@@ -39,6 +39,12 @@ strata inspect ui/portraits/captain.png --alpha-threshold 0.02 --json
 strata cook raw/icon.png -o cooked/icon.png --scale 0.5 --pot --pot-mode pad --margin 2 --bleed --format png
 strata cook raw/ui -o cooked/ui --trim --bleed --jobs 8
 
+# Frame, sharpen, and polish portrait cards or outlined HUD icons in linear light
+strata cook raw/portrait.png -o cooked/portrait_card.png \
+  --width 256 --height 256 --fit-mode cover --sharpen 0.45 --vignette 0.25 --corner-radius 16
+strata cook raw/badge.png -o cooked/badge.png \
+  --outline-width 2 --outline-color "#ffffff" --shadow-offset 0,4 --shadow-blur 4 --shadow-color "#00000080"
+
 # Slice a grid spritesheet into frames (skipping empty cells)
 strata slice raw/hero_sheet.png -o raw/hero --tile-width 64 --tile-height 64 --margin 1 --spacing 2
 
@@ -103,4 +109,6 @@ puts "Fill ratio: #{pack_result.manifest.fill_ratio}, deduplicated: #{pack_resul
 
 ## Geode Integration
 
-`strata` powers the `strata.sprite` and `strata.atlas` built-in providers and `Strata::Godot::ImportAuditor` in [`geode`](https://github.com/spcbeck/geode).
+`strata` powers the `strata.sprite`, `strata.atlas`, `strata.tileset`, and `strata.svg` built-in providers and `Strata::Godot::ImportAuditor` in [`geode`](https://github.com/spcbeck/geode).
+
+See [ROADMAP.md](ROADMAP.md) for upcoming visual-quality milestones (paired `CanvasTexture` atlases, SDF/MSDF icons, `.cube` LUT color grading, and perceptual diffing).

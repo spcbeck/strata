@@ -4,6 +4,19 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+* **Aspect-Preserving Framing (`Transforms::Resize::FitMode`):**
+  * Added `stretch`, `cover` (centered crop-to-fill), and `contain` (centered letterbox-pad) fit modes when both `width` and `height` are specified (`--fit-mode` on `strata cook`).
+* **Linear-Light Look-Dev Transforms (`Transforms::LookDev`):**
+  * Added `Color.parse` (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA` sRGB-to-linear conversion).
+  * Added alpha-weighted separable Gaussian `unsharp_mask` (`sharpen_amount`, `sharpen_radius`, `sharpen_threshold`).
+  * Added radial `vignette` (`vignette`, `vignette_softness`), anti-aliased SDF `round_corners` (`corner_radius`), silhouette `outline` (`outline_width`, `outline_color`, `outline_expand`), and Gaussian `drop_shadow` (`shadow_offset_x`, `shadow_offset_y`, `shadow_blur`, `shadow_color`, `shadow_expand`).
+  * Wired all look-dev options into `CookOptions`, `Cooker.cook_image`, and `strata cook` CLI flags (`--sharpen`, `--sharpen-radius`, `--sharpen-threshold`, `--vignette`, `--vignette-softness`, `--corner-radius`, `--outline-width`, `--outline-color`, `--no-outline-expand`, `--shadow-offset`, `--shadow-blur`, `--shadow-color`, `--no-shadow-expand`).
+* **Roadmap:**
+  * Added `ROADMAP.md` documenting upcoming paired `CanvasTexture` multi-channel atlases, SDF/MSDF icon generation, `.cube` 3D LUT / palette enforcement, and perceptual visual regression diffing.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

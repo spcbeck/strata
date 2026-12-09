@@ -111,6 +111,25 @@ module Strata
         opts.on("--height PX", "Target height") { |v| opts_cfg.height = v.to_i32 }
         opts.on("--scale FACTOR", "Proportional scale factor (e.g. 0.5 or 2.0)") { |v| opts_cfg.scale = v.to_f64 }
         opts.on("--filter NAME", "Filter: lanczos, bicubic, bilinear, box, nearest") { |v| opts_cfg.filter = Transforms::Resize::Filter.parse(v) }
+        opts.on("--fit-mode MODE", "Fit mode when both width & height set: stretch, cover, or contain") { |v| opts_cfg.fit_mode = Transforms::Resize::FitMode.parse(v) }
+        opts.on("--sharpen AMOUNT", "Linear-light unsharp mask amount (e.g. 0.4)") { |v| opts_cfg.sharpen_amount = v.to_f64 }
+        opts.on("--sharpen-radius PX", "Unsharp mask blur radius in pixels (default: 1.0)") { |v| opts_cfg.sharpen_radius = v.to_f64 }
+        opts.on("--sharpen-threshold VAL", "Unsharp mask linear threshold (default: 0.0)") { |v| opts_cfg.sharpen_threshold = v.to_f64 }
+        opts.on("--vignette STRENGTH", "Radial edge vignette strength [0..1]") { |v| opts_cfg.vignette = v.to_f64 }
+        opts.on("--vignette-softness VAL", "Vignette falloff softness (0..1] (default: 0.5)") { |v| opts_cfg.vignette_softness = v.to_f64 }
+        opts.on("--corner-radius PX", "Anti-aliased rounded-corner radius in pixels") { |v| opts_cfg.corner_radius = v.to_f64 }
+        opts.on("--outline-width PX", "Bake outer silhouette stroke of N pixels") { |v| opts_cfg.outline_width = v.to_i32 }
+        opts.on("--outline-color HEX", "Outline hex color #RRGGBB or #RRGGBBAA (default: #000000ff)") { |v| opts_cfg.outline_color = v }
+        opts.on("--no-outline-expand", "Keep canvas dimensions fixed when adding outline") { opts_cfg.outline_expand = false }
+        opts.on("--shadow-offset X,Y", "Drop-shadow offset in pixels as X,Y (e.g. 0,4)") do |v|
+          parts = v.split(',')
+          raise ValidationError.new("--shadow-offset expects X,Y integer pair (got '#{v}')") unless parts.size == 2
+          opts_cfg.shadow_offset_x = parts[0].strip.to_i32
+          opts_cfg.shadow_offset_y = parts[1].strip.to_i32
+        end
+        opts.on("--shadow-blur PX", "Drop-shadow Gaussian blur radius in pixels") { |v| opts_cfg.shadow_blur = v.to_f64 }
+        opts.on("--shadow-color HEX", "Drop-shadow hex color #RRGGBB or #RRGGBBAA (default: #00000080)") { |v| opts_cfg.shadow_color = v }
+        opts.on("--no-shadow-expand", "Keep canvas dimensions fixed when adding drop shadow") { opts_cfg.shadow_expand = false }
         opts.on("--trim", "Trim transparent outer margins") { opts_cfg.trim = true }
         opts.on("--alpha-threshold VAL", "Alpha threshold for trim/bleed [0..1]") { |v| opts_cfg.alpha_threshold = v.to_f32 }
         opts.on("--bleed", "Apply alpha-edge RGB bleed") { opts_cfg.bleed = true }

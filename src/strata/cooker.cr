@@ -6,6 +6,7 @@ require "./codec/aseprite"
 require "./parallel"
 require "./transforms/trim"
 require "./transforms/resize"
+require "./transforms/lookdev"
 
 module Strata
   struct CookOptions
@@ -16,6 +17,7 @@ module Strata
     property height : Int32?
     property scale : Float64?
     property filter : Transforms::Resize::Filter
+    property fit_mode : Transforms::Resize::FitMode
     property? trim : Bool
     property alpha_threshold : Float32
     property? bleed : Bool
@@ -24,6 +26,20 @@ module Strata
     property pot_mode : Transforms::Resize::PotMode
     property margin : Int32
     property? premultiply_alpha : Bool
+    property sharpen_amount : Float64?
+    property sharpen_radius : Float64
+    property sharpen_threshold : Float64
+    property vignette : Float64?
+    property vignette_softness : Float64
+    property corner_radius : Float64?
+    property outline_width : Int32
+    property outline_color : String
+    property? outline_expand : Bool
+    property shadow_offset_x : Int32
+    property shadow_offset_y : Int32
+    property shadow_blur : Float64
+    property shadow_color : String
+    property? shadow_expand : Bool
 
     def initialize(
       @format : Luster::Format = Luster::Format::PNG,
@@ -41,9 +57,25 @@ module Strata
       pot_mode : Transforms::Resize::PotMode | String = Transforms::Resize::PotMode::Stretch,
       @margin : Int32 = 0,
       @premultiply_alpha : Bool = false,
+      fit_mode : Transforms::Resize::FitMode | String = Transforms::Resize::FitMode::Stretch,
+      @sharpen_amount : Float64? = nil,
+      @sharpen_radius : Float64 = 1.0,
+      @sharpen_threshold : Float64 = 0.0,
+      @vignette : Float64? = nil,
+      @vignette_softness : Float64 = 0.5,
+      @corner_radius : Float64? = nil,
+      @outline_width : Int32 = 0,
+      @outline_color : String = "#000000ff",
+      @outline_expand : Bool = true,
+      @shadow_offset_x : Int32 = 0,
+      @shadow_offset_y : Int32 = 0,
+      @shadow_blur : Float64 = 0.0,
+      @shadow_color : String = "#00000080",
+      @shadow_expand : Bool = true,
     )
       @filter = filter.is_a?(Transforms::Resize::Filter) ? filter : Transforms::Resize::Filter.parse(filter)
       @pot_mode = pot_mode.is_a?(Transforms::Resize::PotMode) ? pot_mode : Transforms::Resize::PotMode.parse(pot_mode)
+      @fit_mode = fit_mode.is_a?(Transforms::Resize::FitMode) ? fit_mode : Transforms::Resize::FitMode.parse(fit_mode)
     end
 
     def filter=(value : String) : Transforms::Resize::Filter
@@ -52,6 +84,14 @@ module Strata
 
     def pot_mode=(value : String) : Transforms::Resize::PotMode
       @pot_mode = Transforms::Resize::PotMode.parse(value)
+    end
+
+    def fit_mode=(value : String) : Transforms::Resize::FitMode
+      @fit_mode = Transforms::Resize::FitMode.parse(value)
+    end
+
+    def shadow_active? : Bool
+      @shadow_blur > 0.0 || @shadow_offset_x != 0 || @shadow_offset_y != 0
     end
   end
 
@@ -92,15 +132,64 @@ module Strata
           bleed_radius: options.bleed_radius,
           pot: false,
           alpha_threshold: options.alpha_threshold,
-          scale: options.scale
+          scale: options.scale,
+          fit_mode: options.fit_mode
         )
+      end
+
+      if (amt = options.sharpen_amount) && amt > 0.0
+        cur = Transforms::LookDev.unsharp_mask(
+          cur,
+          amount: amt,
+          radius: options.sharpen_radius,
+          threshold: options.sharpen_threshold
+        )
+      end
+
+      if (vig = options.vignette) && vig > 0.0
+        cur = Transforms::LookDev.vignette(
+          cur,
+          strength: vig,
+          softness: options.vignette_softness
+        )
+      end
+
+      alpha_changed = false
+      if (cr = options.corner_radius) && cr > 0.0
+        cur = Transforms::LookDev.round_corners(cur, radius: cr)
+        alpha_changed = true
+      end
+
+      if options.outline_width > 0
+        cur = Transforms::LookDev.outline(
+          cur,
+          width: options.outline_width,
+          color: options.outline_color,
+          expand: options.outline_expand?,
+          alpha_threshold: options.alpha_threshold
+        )
+        alpha_changed = true
+      end
+
+      if options.shadow_active?
+        cur = Transforms::LookDev.drop_shadow(
+          cur,
+          offset_x: options.shadow_offset_x,
+          offset_y: options.shadow_offset_y,
+          blur_radius: options.shadow_blur,
+          color: options.shadow_color,
+          expand: options.shadow_expand?
+        )
+        alpha_changed = true
       end
 
       if options.margin > 0
         cur = Transforms::Resize.add_margin(cur, options.margin)
-        if options.bleed? && !options.pot?
-          cur = Luster::Transforms::Bleed.call(cur, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold)
-        end
+        alpha_changed = true
+      end
+
+      if options.bleed? && !options.pot? && alpha_changed
+        cur = Luster::Transforms::Bleed.call(cur, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold)
       end
 
       if options.pot?
