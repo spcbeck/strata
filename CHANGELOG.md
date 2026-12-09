@@ -4,6 +4,11 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-09
+
+### Changed
+* Bumped `luster` dependency constraint to `~> 0.6.0`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

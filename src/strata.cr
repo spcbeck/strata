@@ -23,7 +23,7 @@ require "./strata/checker"
 
 # Crystal 2D sprite, UI art, and MaxRects texture atlas pipeline library and CLI.
 module Strata
-  VERSION = "0.5.0"
+  VERSION = "0.5.1"
 
   alias Severity = Luster::Severity
   alias Target = Luster::Target
