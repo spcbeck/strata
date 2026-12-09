@@ -69,7 +69,7 @@ module Strata
           return Hull.new(vertices: rect_verts, area: box_area, saved_overdraw_ratio: 0.0)
         end
 
-        verts = hull_int.map { |(px, py)| {px.to_f64, py.to_f64} }
+        verts = hull_int.map { |(pt_x, pt_y)| {pt_x.to_f64, pt_y.to_f64} }
         verts = simplify_enclosing(verts, max_vertices, w.to_f64, h.to_f64)
         poly_area = polygon_area(verts)
         saved = box_area > 0.0 ? Math.max(0.0, 1.0 - (poly_area / box_area)).round(4) : 0.0

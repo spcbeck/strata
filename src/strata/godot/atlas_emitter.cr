@@ -87,11 +87,11 @@ module Strata
 
         poly_coords = [] of String
         uv_coords = [] of String
-        hull.vertices.each do |(vx, vy)|
-          px = (vx + entry.margin_left.to_f64 - origin_x).round(3)
-          py = (vy + entry.margin_top.to_f64 - origin_y).round(3)
-          ux = (entry.region.x.to_f64 + vx).round(3)
-          uy = (entry.region.y.to_f64 + vy).round(3)
+        hull.vertices.each do |(vert_x, vert_y)|
+          px = (vert_x + entry.margin_left.to_f64 - origin_x).round(3)
+          py = (vert_y + entry.margin_top.to_f64 - origin_y).round(3)
+          ux = (entry.region.x.to_f64 + vert_x).round(3)
+          uy = (entry.region.y.to_f64 + vert_y).round(3)
           poly_coords << "#{px}, #{py}"
           uv_coords << "#{ux}, #{uy}"
         end

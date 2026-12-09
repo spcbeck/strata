@@ -556,10 +556,10 @@ describe "Strata 2D transforms, MaxRects packer, and Godot 4 emitters" do
       # 2x2 grid of 4x4 cells with margin=1, spacing=2 -> total size = 2*1 + 2*4 + 1*2 = 12x12
       sheet = Luster::Image.new(12, 12, Luster::ColorSpace::SRGB)
       # Cell (0,0) at (1,1), Cell (1,0) at (7,1), Cell (0,1) at (1,7) — leave (1,1) empty
-      [{1, 1, 1.0_f32}, {7, 1, 0.5_f32}, {1, 7, 0.2_f32}].each do |(ox, oy, r)|
+      [{1, 1, 1.0_f32}, {7, 1, 0.5_f32}, {1, 7, 0.2_f32}].each do |(origin_x, origin_y, red)|
         4.times do |y|
           4.times do |x|
-            sheet.set_pixel(ox + x, oy + y, r, 0.3_f32, 0.4_f32, 1.0_f32)
+            sheet.set_pixel(origin_x + x, origin_y + y, red, 0.3_f32, 0.4_f32, 1.0_f32)
           end
         end
       end
