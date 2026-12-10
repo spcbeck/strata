@@ -43,11 +43,8 @@ module Strata
           end
         else
           effective_quality = (format.web_p? && lossless) ? 100 : quality
-          {% if Luster.class.methods.any? { |method| method.name == "write" && method.args.any? { |arg| arg.name == "lossless" } } %}
-            Luster.write(tmp, encoded_image, format: format, quality: effective_quality, lossless: lossless)
-          {% else %}
-            Luster.write(tmp, encoded_image, format: format, quality: effective_quality)
-          {% end %}
+          webp_lossless : Bool? = lossless ? true : nil
+          Luster.write(tmp, encoded_image, format: format, quality: effective_quality, lossless: webp_lossless)
         end
         File.rename(tmp, path)
       rescue ex

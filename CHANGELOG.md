@@ -4,6 +4,12 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-10
+
+### Fixed
+* **Godot import audit & quantization (`Strata::Godot::ImportAuditor`, `Strata::Transforms::Quantize`, `Strata::Util`):** Flagged `compress/mode=4` under strict lossless 2D checks, switched sRGB quantization encoding to `Luster::ColorSpace.linear_to_srgb_u8` LUT lookup, and cleaned utility helpers.
+* **Dependencies:** Bumped `luster` requirement to `~> 0.8.0`.
+
 ## [0.6.1] - 2026-12-09
 
 ### Fixed

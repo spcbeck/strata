@@ -45,7 +45,7 @@ module Strata
 
         if require_lossless
           comp = parsed.param("compress/mode")
-          if comp == "1" || comp == "2"
+          if comp == "1" || comp == "2" || comp == "4"
             issues << Checker::Issue.new(
               path: import_path,
               rule: "godot4.2d_lossy_compression",

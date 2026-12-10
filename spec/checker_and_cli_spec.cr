@@ -414,4 +414,28 @@ describe "Strata Cooker, Checker, Godot 2D ImportAuditor, and CLI" do
       JSON.parse(stdout_io.to_s)["manifest"]["sprites"].as_a.size.should eq(2)
     end
   end
+
+  it "flags BasisU (compress/mode=4) under require_lossless and emits lossless VP8L WebP when lossless is true" do
+    with_temp_dir do |dir|
+      spr_png = File.join(dir, "ui_card.png")
+      Luster.write(spr_png, make_sprite_with_border(16, 16, 0, 0.3_f32, 0.6_f32, 0.9_f32))
+      File.write("#{spr_png}.import", <<-IMP)
+        [remap]
+        importer="texture"
+
+        [params]
+        compress/mode=4
+        compress/normal_map=0
+        detect_3d/compress_to=0
+        mipmaps/generate=false
+        IMP
+
+      report = Strata::Checker.run([spr_png], Strata::Checker::Config.new(target: Strata::Target::Godot4, require_lossless: true))
+      report.issues.map(&.rule).should contain("godot4.2d_lossy_compression")
+
+      out_webp = File.join(dir, "ui_card_lossless.webp")
+      Strata::Cooker.cook_file(spr_png, out_webp, Strata::CookOptions.new(format: Luster::Format::WebP, quality: 75, lossless: true))
+      Luster.inspect_file(out_webp).lossless?.should be_true
+    end
+  end
 end
