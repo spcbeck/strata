@@ -12,6 +12,7 @@ module Strata
         dst_y : Int32,
         extrude : Int32 = 0,
         rotated : Bool = false,
+        is_normal : Bool = false,
       ) : Nil
         raise ValidationError.new("extrude must be >= 0 (got #{extrude})") if extrude < 0
 
@@ -63,8 +64,14 @@ module Strata
                 sy = (sh - 1 - dx).clamp(0, sh - 1)
                 s_idx = (sy * sw + sx) * 4
                 d_idx = (py * dw + px) * 4
-                dst_pix[d_idx] = src_pix[s_idx]
-                dst_pix[d_idx + 1] = src_pix[s_idx + 1]
+                if is_normal
+                  # Blit rotates 90 deg CW: source +X maps to +Y_down (-Y_gl), +Y_gl maps to +X
+                  dst_pix[d_idx] = src_pix[s_idx + 1]
+                  dst_pix[d_idx + 1] = (1.0_f32 - src_pix[s_idx]).clamp(0.0_f32, 1.0_f32)
+                else
+                  dst_pix[d_idx] = src_pix[s_idx]
+                  dst_pix[d_idx + 1] = src_pix[s_idx + 1]
+                end
                 dst_pix[d_idx + 2] = src_pix[s_idx + 2]
                 dst_pix[d_idx + 3] = src_pix[s_idx + 3]
               end

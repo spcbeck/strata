@@ -772,7 +772,7 @@ module Strata
         frame_count.times do |frame_idx|
           raise ValidationError.new("Truncated Aseprite frame #{frame_idx}") if cursor.remaining < 16
           frame_start = cursor.pos
-          frame_bytes = cursor.u32.to_i32
+          frame_bytes = checked_u32_to_i32(cursor.u32, "frame size")
           raise ValidationError.new("Invalid Aseprite frame size #{frame_bytes}") if frame_bytes < 16
           frame_end = frame_start + frame_bytes
           raise ValidationError.new("Truncated Aseprite frame #{frame_idx} beyond EOF") if frame_end > bytes.size
@@ -783,7 +783,7 @@ module Strata
           old_chunks = cursor.u16.to_i32
           duration = cursor.u16.to_i32
           cursor.skip(2)
-          new_chunks = cursor.u32.to_i32
+          new_chunks = checked_u32_to_i32(cursor.u32, "chunk count")
           chunk_count = new_chunks == 0 ? old_chunks : new_chunks
           frame_durations[frame_idx] = duration > 0 ? duration : (default_speed > 0 ? default_speed : 100)
           cloned_palette_for_frame = false
@@ -792,7 +792,7 @@ module Strata
             break if cursor.pos >= frame_end
             raise ValidationError.new("Truncated chunk header in frame #{frame_idx}") if frame_end - cursor.pos < 6
             chunk_start = cursor.pos
-            chunk_size = cursor.u32.to_i32
+            chunk_size = checked_u32_to_i32(cursor.u32, "chunk size")
             raise ValidationError.new("Invalid chunk size #{chunk_size} in frame #{frame_idx}") if chunk_size < 6
             chunk_end = chunk_start + chunk_size
             raise ValidationError.new("Chunk overflows frame #{frame_idx}") if chunk_end > frame_end
@@ -1073,14 +1073,22 @@ module Strata
         end
       end
 
+      private def self.checked_u32_to_i32(val : UInt32, label : String) : Int32
+        raise ValidationError.new("Invalid Aseprite #{label} (#{val})") if val > Int32::MAX.to_u32
+        val.to_i32
+      end
+
       private def self.parse_palette_chunk(cursor : ByteCursor, existing : ::Slice(UInt8)) : ::Slice(UInt8)
-        new_size = cursor.u32.to_i32
-        first_idx = cursor.u32.to_i32
-        last_idx = cursor.u32.to_i32
+        new_size = checked_u32_to_i32(cursor.u32, "palette size")
+        first_idx = checked_u32_to_i32(cursor.u32, "palette first index")
+        last_idx = checked_u32_to_i32(cursor.u32, "palette last index")
         cursor.skip(8)
 
-        if new_size < 0 || first_idx < 0 || last_idx > 65_535
+        if new_size < 0 || first_idx < 0 || new_size > 65_536 || last_idx > 65_535
           raise ValidationError.new("Invalid Aseprite palette chunk range (#{first_idx}..#{last_idx}, size=#{new_size})")
+        end
+        if last_idx >= first_idx && (last_idx - first_idx + 1).to_i64 * 6_i64 > cursor.remaining.to_i64
+          raise ValidationError.new("Truncated Aseprite palette chunk payload")
         end
         needed = Math.max(existing.size // 4, Math.max(new_size, last_idx + 1))
         palette = if needed * 4 > existing.size
@@ -1122,6 +1130,7 @@ module Strata
             g = cursor.u8
             b = cursor.u8
             if six_bit
+              raise ValidationError.new("Invalid 6-bit Aseprite palette channel value") if r > 63_u8 || g > 63_u8 || b > 63_u8
               r = ((r.to_u32 * 255_u32) // 63_u32).to_u8
               g = ((g.to_u32 * 255_u32) // 63_u32).to_u8
               b = ((b.to_u32 * 255_u32) // 63_u32).to_u8
@@ -1139,20 +1148,24 @@ module Strata
       end
 
       private def self.parse_slice_chunk(cursor : ByteCursor) : Slice
-        num_keys = cursor.u32.to_i32
+        num_keys = checked_u32_to_i32(cursor.u32, "slice key count")
         flags = cursor.u32
         cursor.skip(4)
         name = cursor.string
 
         nine_patch = (flags & 0x01_u32) != 0
         has_pivot = (flags & 0x02_u32) != 0
+        min_key_bytes = 20_i64 + (nine_patch ? 16_i64 : 0_i64) + (has_pivot ? 8_i64 : 0_i64)
+        if num_keys.to_i64 * min_key_bytes > cursor.remaining.to_i64
+          raise ValidationError.new("Truncated Aseprite slice chunk payload")
+        end
 
         keys = Array(SliceKey).new(num_keys) do
-          frame = cursor.u32.to_i32
+          frame = checked_u32_to_i32(cursor.u32, "slice key frame")
           x = cursor.i32
           y = cursor.i32
-          w = cursor.u32.to_i32
-          h = cursor.u32.to_i32
+          w = checked_u32_to_i32(cursor.u32, "slice width")
+          h = checked_u32_to_i32(cursor.u32, "slice height")
 
           center : Rect? = nil
           if nine_patch
@@ -1177,8 +1190,11 @@ module Strata
       end
 
       private def self.parse_external_files_chunk(cursor : ByteCursor, external_files : Hash(UInt32, String)) : Nil
-        num_entries = cursor.u32.to_i32
+        num_entries = checked_u32_to_i32(cursor.u32, "external files count")
         cursor.skip(8)
+        if num_entries.to_i64 * 14_i64 > cursor.remaining.to_i64
+          raise ValidationError.new("Truncated Aseprite external files chunk payload")
+        end
         num_entries.times do
           id = cursor.u32
           _entry_type = cursor.u8
@@ -1285,7 +1301,7 @@ module Strata
       ) : ParsedTileset
         id = cursor.u32
         flags = cursor.u32
-        num_tiles = cursor.u32.to_i32
+        num_tiles = checked_u32_to_i32(cursor.u32, "tileset count")
         tile_w = cursor.u16.to_i32
         tile_h = cursor.u16.to_i32
         base_index = cursor.i16.to_i32
@@ -1371,9 +1387,8 @@ module Strata
         exclude_set = exclude_layers ? exclude_layers.to_set : nil
 
         tileset_by_id = {} of UInt32 => ParsedTileset
-        parsed.tilesets.each_with_index do |tileset, idx|
+        parsed.tilesets.each do |tileset|
           tileset_by_id[tileset.info.id] = tileset
-          tileset_by_id[idx.to_u32] ||= tileset
         end
 
         frames = Array(Frame).new(parsed.frame_cels.size)
@@ -1403,7 +1418,8 @@ module Strata
 
             if resolved.cel_type == 3
               ts_id = layer.tileset_index || 0_u32
-              if tileset = tileset_by_id[ts_id]?
+              tileset = (ts_id <= Int32::MAX.to_u32 ? parsed.tilesets[ts_id.to_i32]? : nil) || tileset_by_id[ts_id]?
+              if tileset
                 composite_tilemap_cel(
                   canvas,
                   parsed.width,

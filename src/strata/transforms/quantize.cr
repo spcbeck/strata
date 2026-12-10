@@ -91,20 +91,13 @@ module Strata
           off = i * 4
           a_f = pix[off + 3].clamp(0.0_f32, 1.0_f32)
           a_b = (a_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
-          if a_b == 0_u8
-            rgba[off] = 0_u8
-            rgba[off + 1] = 0_u8
-            rgba[off + 2] = 0_u8
-            rgba[off + 3] = 0_u8
-          else
-            r_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off]) : pix[off]
-            g_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off + 1]) : pix[off + 1]
-            b_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off + 2]) : pix[off + 2]
-            rgba[off] = (r_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
-            rgba[off + 1] = (g_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
-            rgba[off + 2] = (b_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
-            rgba[off + 3] = a_b
-          end
+          r_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off]) : pix[off]
+          g_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off + 1]) : pix[off + 1]
+          b_f = srgb ? Luster::ColorSpace.linear_to_srgb(pix[off + 2]) : pix[off + 2]
+          rgba[off] = (r_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          rgba[off + 1] = (g_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          rgba[off + 2] = (b_f * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+          rgba[off + 3] = a_b
           i += 1
         end
         rgba

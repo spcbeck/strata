@@ -4,6 +4,14 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-09
+
+### Fixed
+* **Parallel pooling & Bleed-preserving quantization (`Strata::Parallel`, `Strata::Transforms::Quantize`):** Reused a mutex-guarded `ExecutionContext::Parallel` pool, stopped zeroing transparent RGB channels so prior `--bleed` edge dilation is preserved, and rejected colliding canonical output paths before parallel directory cooking.
+* **Normal-map atlas rotation & SpriteFrames completeness (`Strata::Transforms::Blit`, `Strata::Atlas::Packer`):** Transformed tangent-space `(nx, ny)` vectors on 90° CW rotated companion normal maps, disabled atlas rotation when emitting Godot `CanvasTexture`s, and retained single-frame tagless `.aseprite` sprites in `SpriteFrames`.
+* **Aseprite & tileset hardening (`Strata::Codec::Aseprite`, `Strata::Atlas::TileSet`):** Added checked `UInt32 -> Int32` conversions, chunk byte bounds validation before preallocation, 6-bit old-palette validation, separated tileset ID vs array index lookup, and fixed `TileSet.pack_aseprite` filtered indexing.
+* **Dependencies:** Bumped `luster` requirement to `~> 0.7.1`.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added

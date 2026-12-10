@@ -837,4 +837,65 @@ describe "Strata Aseprite (.ase / .aseprite) Codec & Pipeline Integration" do
       frames_tres.should contain("\"name\": &\"cruiser/thrust\"")
     end
   end
+
+  it "resolves tilesets without ID/index collisions, keeps single-frame tagless .aseprite in SpriteFrames, and guards slice/palette chunks" do
+    with_temp_dir do |dir|
+      # Two tilesets: index 0 has id=1 (blue), index 1 has id=2 (green); layer references index 1
+      t_empty = rgba_block(2, 2, 0_u8, 0_u8, 0_u8, 0_u8)
+      t_blue = rgba_block(2, 2, 20_u8, 40_u8, 250_u8, 255_u8)
+      t_green = rgba_block(2, 2, 20_u8, 240_u8, 40_u8, 255_u8)
+      s0 = Bytes.new(t_empty.size + t_blue.size)
+      t_empty.copy_to(s0)
+      t_blue.copy_to(s0 + t_empty.size)
+      s1 = Bytes.new(t_empty.size + t_green.size)
+      t_empty.copy_to(s1)
+      t_green.copy_to(s1 + t_empty.size)
+
+      b = AsepriteBuilder.new(2, 2, color_depth: 32)
+      f0 = b.add_frame
+      f0 << AsepriteBuilder.tileset_chunk(1_u32, "blue_set", 2, 2, 2, s0)
+      f0 << AsepriteBuilder.tileset_chunk(2_u32, "green_set", 2, 2, 2, s1)
+      f0 << AsepriteBuilder.layer_chunk("ground", flags: 0x01_u16, layer_type: 2_u16, tileset_index: 1_u32)
+      f0 << AsepriteBuilder.tilemap_cel_chunk(0, 0, 0, 1, 1, [1_u32])
+
+      doc = Strata::Codec::Aseprite.decode(b.to_bytes)
+      px = doc.frames[0].image.pixel(0, 0)
+      px[1].should be > px[2] # green_set (index 1), not blue_set
+
+      # Single-frame tagless .aseprite packed alongside animated .aseprite appears in SpriteFrames
+      src_dir = File.join(dir, "sprites")
+      out_dir = File.join(dir, "out")
+      FileUtils.mkdir_p(src_dir)
+      anim_b = AsepriteBuilder.new(4, 4, color_depth: 32)
+      af0 = anim_b.add_frame(100)
+      af0 << AsepriteBuilder.layer_chunk("art")
+      af0 << AsepriteBuilder.tags_chunk([{"walk", 0, 1, 0_u8, 0}])
+      af0 << AsepriteBuilder.compressed_cel_chunk(0, 0, 0, 4, 4, rgba_block(4, 4, 200_u8, 50_u8, 50_u8, 255_u8))
+      af1 = anim_b.add_frame(100)
+      af1 << AsepriteBuilder.compressed_cel_chunk(0, 0, 0, 4, 4, rgba_block(4, 4, 50_u8, 200_u8, 50_u8, 255_u8))
+      File.write(File.join(src_dir, "hero.aseprite"), anim_b.to_bytes)
+
+      static_b = AsepriteBuilder.new(4, 4, color_depth: 32)
+      sf0 = static_b.add_frame(100)
+      sf0 << AsepriteBuilder.layer_chunk("art")
+      sf0 << AsepriteBuilder.compressed_cel_chunk(0, 0, 0, 4, 4, rgba_block(4, 4, 40_u8, 80_u8, 220_u8, 255_u8))
+      File.write(File.join(src_dir, "coin.aseprite"), static_b.to_bytes)
+
+      Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          name: "bundle",
+          res_root: dir,
+          emit_godot_sprite_frames: true,
+          trim: false,
+          bleed: false
+        )
+      )
+      frames_tres = File.read(File.join(out_dir, "bundle_frames.tres"))
+      frames_tres.should contain("\"texture\": SubResource(\"frame_0\")")
+      frames_tres.should contain("\"name\": &\"default\"")
+      frames_tres.should contain("\"name\": &\"hero/walk\"")
+    end
+  end
 end

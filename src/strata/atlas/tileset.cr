@@ -217,8 +217,11 @@ module Strata
                      embedded_sets.find { |tileset| tileset.info.name == ts_name } ||
                        raise ValidationError.new("Aseprite tileset '#{ts_name}' not found in '#{aseprite_path}'")
                    elsif ts_idx = tileset_index
-                     embedded_sets[ts_idx]? || embedded_sets.find { |tileset| tileset.info.id.to_i32 == ts_idx } ||
+                     cand = (ts_idx >= 0 ? doc.tilesets[ts_idx]? : nil) || doc.tilesets.find { |tileset| tileset.info.id.to_i32 == ts_idx }
+                     unless cand && cand.info.embedded?
                        raise ValidationError.new("Aseprite tileset index #{ts_idx} not found in '#{aseprite_path}'")
+                     end
+                     cand
                    else
                      embedded_sets[0]
                    end

@@ -948,4 +948,49 @@ describe "Strata 2D transforms, MaxRects packer, and Godot 4 emitters" do
       File.read(hero_tres).should contain("res://atlases/chars_0_canvas.tres")
     end
   end
+
+  it "preserves bleed RGB in Quantize when alpha == 0, rotates companion normal vectors, and rejects cook_directory stem collisions" do
+    # Quantize preserves RGB on alpha == 0
+    q_img = Luster::Image.new(2, 1, Luster::ColorSpace::SRGB)
+    q_img.set_pixel(0, 0, 1.0_f32, 0.25_f32, 0.0_f32, 1.0_f32)
+    q_img.set_pixel(1, 0, 1.0_f32, 0.25_f32, 0.0_f32, 0.0_f32)
+    io = IO::Memory.new
+    Strata::Transforms::Quantize.write_indexed_png(io, q_img, max_colors: 8, dither: false)
+    raw = CrImage::PNG.read(IO::Memory.new(io.to_slice))
+    px = raw.at(1, 0).as(CrImage::Color::NRGBA)
+    px.a.should eq(0_u8)
+    px.r.should eq(255_u8)
+
+    # Blit rotated normal vector 90 deg CW: (+X east -> -Y south), (+Y north -> +X east)
+    n_src = Luster::Image.new(1, 2, Luster::ColorSpace::SRGB)
+    n_src.set_pixel(0, 0, 1.0_f32, 0.5_f32, 0.5_f32, 1.0_f32) # (nx=+1, ny=0)
+    n_src.set_pixel(0, 1, 0.5_f32, 1.0_f32, 0.5_f32, 1.0_f32) # (nx=0, ny=+1)
+    n_dst = Luster::Image.new(2, 1, Luster::ColorSpace::SRGB)
+    Strata::Transforms::Blit.blit_with_extrude(n_dst, n_src, 0, 0, rotated: true, is_normal: true)
+    # y=0 (x=0, y=0) rotates to (dx=1, dy=0); y=1 rotates to (dx=0, dy=0)
+    n_dst.pixel(1, 0)[0].should be_close(0.5_f32, 1e-5_f32)
+    n_dst.pixel(1, 0)[1].should be_close(0.0_f32, 1e-5_f32)
+    n_dst.pixel(0, 0)[0].should be_close(1.0_f32, 1e-5_f32)
+    n_dst.pixel(0, 0)[1].should be_close(0.5_f32, 1e-5_f32)
+
+    # allow_rotation disallowed when emit_godot_canvas_texture is true
+    with_temp_dir do |dir|
+      expect_raises(Strata::ValidationError, /allow_rotation/) do
+        Strata::Atlas::Packer.pack(
+          [{"a", q_img}],
+          Strata::Atlas::PackOptions.new(output_dir: dir, allow_rotation: true, emit_godot_canvas_texture: true)
+        )
+      end
+
+      # cook_directory stem collision rejection
+      src_dir = File.join(dir, "src")
+      out_dir = File.join(dir, "out")
+      FileUtils.mkdir_p(src_dir)
+      Luster.write(File.join(src_dir, "hero.png"), q_img)
+      Luster.write(File.join(src_dir, "hero.webp"), q_img)
+      expect_raises(Strata::ValidationError, /collision/i) do
+        Strata::Cooker.cook_directory(src_dir, out_dir, Strata::CookOptions.new(format: Luster::Format::PNG))
+      end
+    end
+  end
 end

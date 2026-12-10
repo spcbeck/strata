@@ -478,7 +478,7 @@ module Strata
           file_anim_cfgs.each { |key, val| auto_anim_cfgs[key] = val }
           file_pivots.each { |key, val| auto_pivots[key] = val }
           file_user_data.each { |key, val| auto_user_data[key] = val }
-          unless is_ase
+          if !is_ase || file_anims.empty?
             frames.each do |(name, img)|
               non_ase_entries << SpriteEntry.new(name: name, page: 0, region: Rect.new(0, 0, img.width, img.height), orig_w: img.width, orig_h: img.height)
             end
@@ -704,8 +704,8 @@ module Strata
         raise ValidationError.new("padding and extrude must be >= 0") if options.padding < 0 || options.extrude < 0
         raise ValidationError.new("anchor_min_row_pixels must be >= 1") if options.anchor_min_row_pixels < 1
         has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
-        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh?)
-          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, or Polygon2D resources")
+        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh? || options.emit_godot_canvas_texture?)
+          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, CanvasTexture, or Polygon2D resources")
         end
 
         seen_names = Set(String).new
@@ -1065,6 +1065,7 @@ module Strata
           if encode_comp_map = companions
             page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
               comp_canvas = Luster::Image.new(page.width, page.height, Luster::ColorSpace::SRGB)
+              is_norm_comp = NORMAL_SUFFIX_REGEX.matches?(suf)
               page.placements.each do |placed|
                 next unless sprite_comps = encode_comp_map[placed.sprite.name]?
                 next unless comp_src = sprite_comps[suf]?
@@ -1075,10 +1076,11 @@ module Strata
                   placed.x,
                   placed.y,
                   extrude: extrude,
-                  rotated: placed.rotated
+                  rotated: placed.rotated,
+                  is_normal: is_norm_comp
                 )
               end
-              comp_quant = NORMAL_SUFFIX_REGEX.matches?(suf) ? nil : options.quantize_colors
+              comp_quant = is_norm_comp ? nil : options.quantize_colors
               Util.write_image_atomic(
                 comp_path,
                 comp_canvas,

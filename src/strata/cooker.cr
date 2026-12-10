@@ -428,6 +428,21 @@ module Strata
       out_abs = File.expand_path(output_dir)
       ext = options.format.extension
 
+      unless in_place
+        seen_dests = {} of String => String
+        files.each do |input_path|
+          rel = Path[File.expand_path(input_path)].relative_to(src_abs).to_s.tr("\\", "/")
+          rel_dir = File.dirname(rel)
+          stem = File.basename(rel, File.extname(rel))
+          dest_dir = rel_dir == "." ? out_abs : File.join(out_abs, rel_dir)
+          dest_path = File.expand_path(File.join(dest_dir, "#{stem}#{ext}"))
+          if prev_src = seen_dests[dest_path]?
+            raise ValidationError.new("Output collision in cook_directory: '#{prev_src}' and '#{input_path}' both target '#{dest_path}'")
+          end
+          seen_dests[dest_path] = input_path
+        end
+      end
+
       Parallel.map(files, jobs: jobs) do |input_path|
         if in_place
           in_fmt = Luster::Format.from_extension(input_path)

@@ -1,6 +1,24 @@
 module Strata
   # Bounded multi-core worker pool helper for parallel sprite decoding, preparation, and auditing.
   module Parallel
+    {% if flag?(:execution_context) %}
+      @@pool : Fiber::ExecutionContext::Parallel? = nil
+      @@pool_mutex = Mutex.new
+
+      private def self.acquire_pool(worker_count : Int32) : Fiber::ExecutionContext::Parallel
+        @@pool_mutex.synchronize do
+          if pool = @@pool
+            pool.resize(worker_count) if pool.capacity < worker_count
+            pool
+          else
+            Fiber::ExecutionContext::Parallel.new("strata-parallel", maximum: worker_count).tap do |pool|
+              @@pool = pool
+            end
+          end
+        end
+      end
+    {% end %}
+
     def self.default_jobs : Int32
       Math.max(1, System.cpu_count.to_i32)
     end
@@ -15,7 +33,7 @@ module Strata
         if worker_count > 1
           results = Array(U?).new(items.size, nil)
           errors = Array(Exception?).new(items.size, nil)
-          pool = Fiber::ExecutionContext::Parallel.new("strata-parallel", maximum: worker_count)
+          pool = acquire_pool(worker_count)
           next_idx = Atomic(Int32).new(0)
           done = Channel(Nil).new(worker_count)
 
