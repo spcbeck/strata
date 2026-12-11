@@ -24,6 +24,7 @@ module Strata
       when "pack", "atlas" then handle_pack(rest, stdout)
       when "slice"         then handle_slice(rest, stdout)
       when "tileset"       then handle_tileset(rest, stdout)
+      when "slug"          then handle_slug(rest, stdout)
       when "check"         then handle_check(rest, stdout)
       else
         stderr.puts "Unknown command '#{cmd}'. Run 'strata --help' for usage."
@@ -44,6 +45,7 @@ module Strata
           pack      Pack sprites, sheets, or .aseprite files into MaxRects atlases + JSON / Godot 4 .tres (alias: atlas)
           slice     Slice grid/strip spritesheets or .aseprite animations into individual frames
           tileset   Cook extruded grid or .aseprite tilesets + non-destructive Godot 4 TileSet .tres
+          slug      Compile an SVG file into Slug GPU quadratic curve/band textures + Godot 4 shader/material
           check     Audit 2D sprite budgets, aspect/size rules, and Godot 4 2D .import sidecars
         HELP
     end
@@ -620,6 +622,63 @@ module Strata
       end
 
       report.passed? ? 0 : 2
+    end
+
+    private def self.handle_slug(args : Array(String), stdout : IO) : Int32
+      out_target : String? = nil
+      bands_x = 8
+      bands_y = 8
+      tolerance = 0.25
+      fill_rule = "nonzero"
+      emit_godot = true
+      res_root : String? = nil
+      json_output = false
+      help_requested = false
+      inputs = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: strata slug <input.svg> -o <out_dir_or_prefix> [options]"
+        opts.on("-o PATH", "--output PATH", "Output directory or file prefix") { |v| out_target = v }
+        opts.on("--bands-x N", "Horizontal Slug band count 1..64 (default: 8)") { |v| bands_x = v.to_i32 }
+        opts.on("--bands-y N", "Vertical Slug band count 1..64 (default: 8)") { |v| bands_y = v.to_i32 }
+        opts.on("--tolerance F", "Cubic-to-quadratic flatness tolerance (default: 0.25)") { |v| tolerance = v.to_f64 }
+        opts.on("--fill-rule RULE", "SVG fill rule: nonzero or evenodd (default: nonzero)") { |v| fill_rule = v }
+        opts.on("--res-root PATH", "Godot project res:// root directory") { |v| res_root = v }
+        opts.on("--no-godot", "Skip emitting .gdshader and .tres material") { emit_godot = false }
+        opts.on("--json", "Emit JSON report") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| inputs.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("strata slug requires exactly one input SVG file") unless inputs.size == 1
+      raw_dest = out_target
+      dest = raw_dest ? raw_dest : File.dirname(inputs[0])
+
+      stem = File.basename(inputs[0], File.extname(inputs[0]))
+      out_prefix = if Dir.exists?(dest) || dest.ends_with?('/') || dest.ends_with?('\\')
+                     File.join(dest, stem)
+                   else
+                     dest
+                   end
+
+      opts_cfg = Vector::Slug::Options.new(
+        bands_x: bands_x,
+        bands_y: bands_y,
+        tolerance: tolerance,
+        fill_rule: fill_rule,
+        emit_godot: emit_godot,
+        res_root: res_root
+      )
+      report = Vector::Slug.compile_file(inputs[0], out_prefix, opts_cfg)
+      if json_output
+        stdout.puts report.to_pretty_json
+      else
+        stdout.puts "Compiled Slug vector '#{inputs[0]}': #{report.curve_count} quadratic curves (#{report.bands_x}x#{report.bands_y} bands)"
+        stdout.puts "  Curves: #{report.curve_texture_path} (#{report.curve_tex_width}x#{report.curve_tex_height})"
+        stdout.puts "  Bands:  #{report.band_texture_path} (#{report.band_tex_width}x#{report.band_tex_height})"
+      end
+      0
     end
 
     private def self.parse_u8_flag(flag : String, raw : String) : UInt8
