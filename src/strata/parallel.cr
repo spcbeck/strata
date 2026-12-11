@@ -1,9 +1,11 @@
+require "wait_group"
+
 module Strata
   # Bounded multi-core worker pool helper for parallel sprite decoding, preparation, and auditing.
   module Parallel
-    {% if flag?(:execution_context) %}
+    {% unless flag?(:without_mt) %}
       @@pool : Fiber::ExecutionContext::Parallel? = nil
-      @@pool_mutex = Mutex.new
+      @@pool_mutex = Sync::Mutex.new
 
       private def self.acquire_pool(worker_count : Int32) : Fiber::ExecutionContext::Parallel
         @@pool_mutex.synchronize do
@@ -23,19 +25,19 @@ module Strata
       Math.max(1, System.cpu_count.to_i32)
     end
 
-    # Maps `items` across up to `jobs` parallel workers when compiled with `-Dexecution_context`.
+    # Maps `items` across up to `jobs` parallel workers (`-Dwithout_mt` disables multi-threading).
     def self.map(items : Array(T), jobs : Int32 = default_jobs, &block : T -> U) : Array(U) forall T, U
       return [] of U if items.empty?
 
       worker_count = Math.max(1, Math.min(jobs, items.size))
 
-      {% if flag?(:execution_context) %}
+      {% unless flag?(:without_mt) %}
         if worker_count > 1
           results = Array(U?).new(items.size, nil)
           errors = Array(Exception?).new(items.size, nil)
           pool = acquire_pool(worker_count)
           next_idx = Atomic(Int32).new(0)
-          done = Channel(Nil).new(worker_count)
+          wg = WaitGroup.new(worker_count)
 
           worker_count.times do
             pool.spawn do
@@ -50,12 +52,12 @@ module Strata
                   end
                 end
               ensure
-                done.send(nil)
+                wg.done
               end
             end
           end
 
-          worker_count.times { done.receive }
+          wg.wait
           errors.each { |err| raise err if err }
           return results.map(&.as(U))
         end
