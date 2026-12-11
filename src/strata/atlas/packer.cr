@@ -13,6 +13,7 @@ require "../transforms/slice"
 require "../transforms/polygon"
 require "../godot/atlas_emitter"
 require "./max_rects"
+require "./rgba8"
 
 module Strata
   module Atlas
@@ -61,6 +62,10 @@ module Strata
       property? emit_caster_mask : Bool
       property caster_alpha_threshold : UInt8
       property cache_dir : String?
+      property png_level : PngCompressionLevel
+      property? png_auto_palette : Bool
+      property ktx2_mode : Luster::Ktx2Mode?
+      property? generate_mipmaps : Bool
 
       def initialize(
         @output_dir : String = ".",
@@ -107,12 +112,26 @@ module Strata
         @emit_caster_mask : Bool = false,
         @caster_alpha_threshold : UInt8 = 200_u8,
         @cache_dir : String? = nil,
+        png_level : PngCompressionLevel | String = PngCompressionLevel::Default,
+        @png_auto_palette : Bool = false,
+        ktx2_mode : (Luster::Ktx2Mode | String)? = nil,
+        @generate_mipmaps : Bool = false,
       )
         @heuristic = heuristic.is_a?(Heuristic) ? heuristic : Heuristic.parse(heuristic)
+        @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
+        @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
       end
 
       def heuristic=(value : String) : Heuristic
         @heuristic = Heuristic.parse(value)
+      end
+
+      def png_level=(value : String) : PngCompressionLevel
+        @png_level = PngCompressionLevel.parse(value)
+      end
+
+      def ktx2_mode=(value : String?) : Luster::Ktx2Mode?
+        @ktx2_mode = value ? Luster::Ktx2Mode.parse(value) : nil
       end
 
       def options_signature : String
@@ -188,6 +207,10 @@ module Strata
           @anchor_min_row_pixels,
           @emit_caster_mask,
           @caster_alpha_threshold,
+          @png_level.label,
+          @png_auto_palette,
+          @ktx2_mode.try(&.label),
+          @generate_mipmaps,
         ].join("|")
       end
     end
@@ -300,10 +323,18 @@ module Strata
 
     private record PreparedSprite,
       name : String,
-      image : Luster::Image,
+      image : Rgba8Image,
       bounds : TrimBounds,
       trimmed : Bool,
       content_hash : String,
+      hull : Transforms::Polygon::Hull? = nil,
+      anchor_metrics : AnchorMetrics? = nil,
+      companions : Hash(String, Rgba8Image)? = nil
+
+    private record AliasSprite,
+      name : String,
+      bounds : TrimBounds,
+      trimmed : Bool,
       hull : Transforms::Polygon::Hull? = nil,
       anchor_metrics : AnchorMetrics? = nil
 
@@ -374,6 +405,8 @@ module Strata
         exclude_layers : Array(String)? = nil,
         include_hidden : Bool = false,
       ) : PackResult
+        validate_pack_options!(options)
+
         is_single_file = File.file?(root_dir)
         expanded_root = File.expand_path(root_dir)
         file_stems = files.map do |path|
@@ -388,7 +421,8 @@ module Strata
         all_stems = file_stems.map(&.[1]).to_set
 
         base_files = [] of {String, String}
-        companion_files = [] of {String, String, String}
+        comp_paths_by_base = Hash(String, Array({String, String})).new { |hash, key| hash[key] = [] of {String, String} }
+        present_comp_suffixes = Set(String).new
         suffixes = (options.companion_suffixes || [] of String).reject(&.empty?).uniq!.sort_by! { |suf| -suf.size }
 
         if suffixes.empty?
@@ -410,7 +444,8 @@ module Strata
             end
 
             if (m_base = matched_base) && (m_suf = matched_suf)
-              companion_files << {path, m_base, m_suf}
+              comp_paths_by_base[m_base] << {m_suf, path}
+              present_comp_suffixes << m_suf
             else
               base_files << {path, stem}
             end
@@ -419,14 +454,18 @@ module Strata
 
         raise PackError.new("No sprite images found in '#{root_dir}'") if base_files.empty?
 
+        ordered_suffixes = compute_ordered_suffixes(present_comp_suffixes, options.companion_suffixes)
         namespace_ase_tags = base_files.size > 1
 
+        # Validate duplicate names up front for non-Aseprite inputs; Aseprite multi-frame names
+        # are checked cleanly when assembling prepared sprites below.
         per_file_results = Parallel.map(base_files, jobs: options.jobs) do |(path, stem)|
-          frames = [] of {String, Luster::Image}
+          prepared_list = [] of PreparedSprite
           file_anims = {} of String => Array(String)
           file_anim_cfgs = {} of String => Godot::AtlasEmitter::AnimationConfig
           file_pivots = {} of String => {Int32, Int32}
           file_user_data = {} of String => String
+          non_ase_entries = [] of SpriteEntry
           is_ase = false
 
           if Codec::Aseprite.aseprite_file?(path)
@@ -443,7 +482,6 @@ module Strata
                             pad_w = Math.max(2, doc.frames.size.to_s.size)
                             doc.frames.map_with_index { |_frame, idx| "#{stem}_#{idx.to_s.rjust(pad_w, '0')}" }
                           end
-            doc.frames.each_with_index { |frame, idx| frames << {frame_names[idx], frame.image} }
 
             if doc.frames.size > 1 || !doc.tags.empty?
               raw_anims, raw_cfgs = doc.build_animations(frame_names, default_fps: options.fps)
@@ -457,44 +495,56 @@ module Strata
             end
 
             collect_aseprite_frame_metadata(doc, frame_names, file_pivots, file_user_data)
+
+            doc.frames.each_with_index do |frame, idx|
+              f_name = frame_names[idx]
+              raw_img = Rgba8Image.from_luster(frame.image)
+              if file_anims.empty?
+                non_ase_entries << SpriteEntry.new(name: f_name, page: 0, region: Rect.new(0, 0, raw_img.width, raw_img.height), orig_w: raw_img.width, orig_h: raw_img.height)
+              end
+              prepared_list << prepare_rgba8(f_name, raw_img, nil, options)
+            end
           else
-            img = Luster.read(path, color_space: Luster::ColorSpace::SRGB)
-            frames << {stem, img}
+            raw_img = Rgba8Image.decode_file(path)
+            raw_comps : Hash(String, Rgba8Image)? = nil
+            if comp_specs = comp_paths_by_base[stem]?
+              unless comp_specs.empty?
+                cmap = {} of String => Rgba8Image
+                comp_specs.each do |(suf, comp_path)|
+                  cmap[suf] = Rgba8Image.decode_file(comp_path)
+                end
+                raw_comps = cmap
+              end
+            end
+            non_ase_entries << SpriteEntry.new(name: stem, page: 0, region: Rect.new(0, 0, raw_img.width, raw_img.height), orig_w: raw_img.width, orig_h: raw_img.height)
+            prepared_list << prepare_rgba8(stem, raw_img, raw_comps, options)
           end
 
-          {frames, file_anims, file_anim_cfgs, file_pivots, file_user_data, is_ase}
+          {prepared_list, file_anims, file_anim_cfgs, file_pivots, file_user_data, non_ase_entries, is_ase}
         end
 
-        inputs = [] of {String, Luster::Image}
+        prepared = Array(PreparedSprite).new(per_file_results.sum(&.[0].size))
         ase_anims = {} of String => Array(String)
         auto_anim_cfgs = {} of String => Godot::AtlasEmitter::AnimationConfig
         auto_pivots = {} of String => {Int32, Int32}
         auto_user_data = {} of String => String
         non_ase_entries = [] of SpriteEntry
 
-        per_file_results.each do |(frames, file_anims, file_anim_cfgs, file_pivots, file_user_data, is_ase)|
-          inputs.concat(frames)
+        per_file_results.each do |(file_preps, file_anims, file_anim_cfgs, file_pivots, file_user_data, file_non_ase, _is_ase)|
+          prepared.concat(file_preps)
           file_anims.each { |key, val| ase_anims[key] = val }
           file_anim_cfgs.each { |key, val| auto_anim_cfgs[key] = val }
           file_pivots.each { |key, val| auto_pivots[key] = val }
           file_user_data.each { |key, val| auto_user_data[key] = val }
-          if !is_ase || file_anims.empty?
-            frames.each do |(name, img)|
-              non_ase_entries << SpriteEntry.new(name: name, page: 0, region: Rect.new(0, 0, img.width, img.height), orig_w: img.width, orig_h: img.height)
-            end
-          end
+          non_ase_entries.concat(file_non_ase)
         end
+        per_file_results.clear
 
-        companions_map : Hash(String, Hash(String, Luster::Image))? = nil
-        unless companion_files.empty?
-          loaded_companions = Parallel.map(companion_files, jobs: options.jobs) do |(path, base_stem, suf)|
-            {base_stem, suf, Luster.read(path, color_space: Luster::ColorSpace::SRGB)}
+        seen_names = Set(String).new
+        prepared.each do |prep|
+          unless seen_names.add?(prep.name)
+            raise ValidationError.new("Duplicate sprite name '#{prep.name}' in atlas '#{options.name}'")
           end
-          cmap = Hash(String, Hash(String, Luster::Image)).new { |hash, key| hash[key] = {} of String => Luster::Image }
-          loaded_companions.each do |(base_stem, suf, img)|
-            cmap[base_stem][suf] = img
-          end
-          companions_map = cmap unless cmap.empty?
         end
 
         effective_opts = options
@@ -515,7 +565,7 @@ module Strata
           explicit_anims = merged_anims
         end
 
-        pack(inputs, effective_opts, explicit_animations: explicit_anims, companions: companions_map)
+        pack_prepared(prepared, effective_opts, ordered_suffixes, explicit_animations: explicit_anims)
       rescue ex : Luster::Error
         raise Strata::Error.new(ex.message || "Failed reading atlas input image")
       end
@@ -698,15 +748,8 @@ module Strata
         explicit_animations : Hash(String, Array(String))? = nil,
         companions : Hash(String, Hash(String, Luster::Image))? = nil,
       ) : PackResult
-        Strata.validate_output_format!(options.format)
+        validate_pack_options!(options)
         raise PackError.new("Cannot pack empty sprite list") if inputs.empty?
-        raise ValidationError.new("max_width and max_height must be > 0") if options.max_width <= 0 || options.max_height <= 0
-        raise ValidationError.new("padding and extrude must be >= 0") if options.padding < 0 || options.extrude < 0
-        raise ValidationError.new("anchor_min_row_pixels must be >= 1") if options.anchor_min_row_pixels < 1
-        has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
-        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh? || options.emit_godot_canvas_texture?)
-          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, CanvasTexture, or Polygon2D resources")
-        end
 
         seen_names = Set(String).new
         inputs.each do |(name, _)|
@@ -717,83 +760,159 @@ module Strata
 
         ordered_suffixes = [] of String
         if initial_comp_map = companions
-          present_suffixes = initial_comp_map.values.flat_map(&.keys).uniq!.sort!
-          present_set = present_suffixes.to_set
-          seen_suf = Set(String).new
-          if opt_sufs = options.companion_suffixes
-            opt_sufs.each do |suf|
-              ordered_suffixes << suf if present_set.includes?(suf) && seen_suf.add?(suf)
-            end
-          end
-          present_suffixes.each do |suf|
-            ordered_suffixes << suf if seen_suf.add?(suf)
-          end
+          present_suffixes = initial_comp_map.values.flat_map(&.keys).to_set
+          ordered_suffixes = compute_ordered_suffixes(present_suffixes, options.companion_suffixes)
         end
 
         prepared = Parallel.map(inputs, jobs: options.jobs) do |(name, img)|
+          raw_comps : Hash(String, Rgba8Image)? = nil
           if sprite_comps = companions.try(&.[name]?)
-            sprite_comps.each do |suf, comp_img|
-              if comp_img.width != img.width || comp_img.height != img.height
-                raise ValidationError.new("Companion '#{name}#{suf}' (#{comp_img.width}x#{comp_img.height}) does not match sprite '#{name}' (#{img.width}x#{img.height})")
+            unless sprite_comps.empty?
+              cmap = {} of String => Rgba8Image
+              sprite_comps.each do |suf, comp_img|
+                cmap[suf] = Rgba8Image.from_luster(comp_img)
               end
+              raw_comps = cmap
             end
           end
-
-          anchor_metrics = if options.emit_anchor_metrics?
-                             Transforms::Trim.compute_anchor_metrics(
-                               img,
-                               alpha_threshold: options.anchor_alpha_threshold,
-                               min_row_pixels: options.anchor_min_row_pixels
-                             )
-                           end
-
-          trimmed_img, bounds = if options.trim?
-                                  Transforms::Trim.trim(img, alpha_threshold: options.alpha_threshold)
-                                else
-                                  {img.clone, TrimBounds.new(img.width, img.height, Rect.new(0, 0, img.width, img.height))}
-                                end
-          final_img = options.bleed? ? Luster::Transforms::Bleed.call(trimmed_img, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : trimmed_img
-          hull = if options.emit_godot_polygon_mesh?
-                   Transforms::Polygon.compute_hull(final_img, alpha_threshold: options.alpha_threshold, max_vertices: options.polygon_max_vertices)
-                 end
-
-          sprite_comps = companions.try(&.[name]?)
-          hash = if sprite_comps && !sprite_comps.empty?
-                   hash_image_with_companions(final_img, sprite_comps)
-                 else
-                   hash_image(final_img)
-                 end
-
-          PreparedSprite.new(
-            name: name,
-            image: final_img,
-            bounds: bounds,
-            trimmed: options.trim? && bounds.trimmed?,
-            content_hash: hash,
-            hull: hull,
-            anchor_metrics: anchor_metrics
-          )
+          prepare_rgba8(name, Rgba8Image.from_luster(img), raw_comps, options)
         end
 
-        # Deduplicate deterministically in ascending name order so canonical choice is reproducible.
+        pack_prepared(prepared, options, ordered_suffixes, explicit_animations: explicit_animations)
+      end
+
+      private def self.validate_pack_options!(options : PackOptions) : Nil
+        Strata.validate_output_format!(options.format)
+        raise ValidationError.new("max_width and max_height must be > 0") if options.max_width <= 0 || options.max_height <= 0
+        raise ValidationError.new("padding and extrude must be >= 0") if options.padding < 0 || options.extrude < 0
+        raise ValidationError.new("anchor_min_row_pixels must be >= 1") if options.anchor_min_row_pixels < 1
+        has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
+        if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh? || options.emit_godot_canvas_texture?)
+          raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, CanvasTexture, or Polygon2D resources")
+        end
+      end
+
+      private def self.compute_ordered_suffixes(
+        present_suffixes : Set(String),
+        requested_suffixes : Array(String)?,
+      ) : Array(String)
+        return [] of String if present_suffixes.empty?
+        ordered = [] of String
+        seen = Set(String).new
+        if req = requested_suffixes
+          req.each do |suf|
+            ordered << suf if present_suffixes.includes?(suf) && seen.add?(suf)
+          end
+        end
+        present_suffixes.to_a.sort!.each do |suf|
+          ordered << suf if seen.add?(suf)
+        end
+        ordered
+      end
+
+      private def self.prepare_rgba8(
+        name : String,
+        img : Rgba8Image,
+        raw_companions : Hash(String, Rgba8Image)?,
+        options : PackOptions,
+      ) : PreparedSprite
+        if sprite_comps = raw_companions
+          sprite_comps.each do |suf, comp_img|
+            if comp_img.width != img.width || comp_img.height != img.height
+              raise ValidationError.new("Companion '#{name}#{suf}' (#{comp_img.width}x#{comp_img.height}) does not match sprite '#{name}' (#{img.width}x#{img.height})")
+            end
+          end
+        end
+
+        anchor_metrics = if options.emit_anchor_metrics?
+                           img.compute_anchor_metrics(
+                             alpha_threshold: options.anchor_alpha_threshold,
+                             min_row_pixels: options.anchor_min_row_pixels
+                           )
+                         end
+
+        trimmed_img, bounds = if options.trim?
+                                img.trim(alpha_threshold: options.alpha_threshold)
+                              else
+                                {img, TrimBounds.new(img.width, img.height, Rect.new(0, 0, img.width, img.height))}
+                              end
+
+        cropped_companions : Hash(String, Rgba8Image)? = nil
+        if sprite_comps = raw_companions
+          unless sprite_comps.empty?
+            cmap = {} of String => Rgba8Image
+            sprite_comps.each do |suf, comp_src|
+              cmap[suf] = comp_src.crop(bounds.crop)
+            end
+            cropped_companions = cmap
+          end
+        end
+
+        final_img = options.bleed? ? trimmed_img.bleed(radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : trimmed_img
+        hull = if options.emit_godot_polygon_mesh?
+                 Transforms::Polygon.compute_hull_rgba8(
+                   final_img.pixels,
+                   final_img.width,
+                   final_img.height,
+                   alpha_threshold: options.alpha_threshold,
+                   max_vertices: options.polygon_max_vertices
+                 )
+               end
+
+        hash = if c_map = cropped_companions
+                 hash_rgba8_with_companions(final_img, c_map)
+               else
+                 hash_rgba8(final_img)
+               end
+
+        PreparedSprite.new(
+          name: name,
+          image: final_img,
+          bounds: bounds,
+          trimmed: options.trim? && bounds.trimmed?,
+          content_hash: hash,
+          hull: hull,
+          anchor_metrics: anchor_metrics,
+          companions: cropped_companions
+        )
+      end
+
+      private def self.pack_prepared(
+        prepared : Array(PreparedSprite),
+        options : PackOptions,
+        ordered_suffixes : Array(String),
+        explicit_animations : Hash(String, Array(String))? = nil,
+      ) : PackResult
+        raise PackError.new("Cannot pack empty sprite list") if prepared.empty?
+        has_nine_slice = options.nine_slice_configs.try(&.empty?) == false
+
+        # Deduplicate deterministically in ascending name order; aliases retain metadata only (no pixel buffers).
         canonical_sprites = [] of PreparedSprite
-        aliases = Hash(String, Array(PreparedSprite)).new { |hash, key| hash[key] = [] of PreparedSprite }
+        aliases = Hash(String, Array(AliasSprite)).new { |hash, key| hash[key] = [] of AliasSprite }
         dedup_count = 0
 
         if options.deduplicate?
           by_hash = {} of String => PreparedSprite
           prepared.sort_by(&.name).each do |prep|
             if canonical = by_hash[prep.content_hash]?
-              aliases[canonical.name] << prep
+              aliases[canonical.name] << AliasSprite.new(
+                name: prep.name,
+                bounds: prep.bounds,
+                trimmed: prep.trimmed,
+                hull: prep.hull,
+                anchor_metrics: prep.anchor_metrics
+              )
               dedup_count += 1
             else
               by_hash[prep.content_hash] = prep
               canonical_sprites << prep
             end
           end
+          by_hash.clear
         else
           canonical_sprites.concat(prepared)
         end
+        prepared.clear
 
         # Deterministic descending sort by max dimension, then area, then name.
         canonical_sprites.sort! do |a, b|
@@ -818,16 +937,28 @@ module Strata
           end
         end
 
-        heuristics = options.heuristic.best? ? [Heuristic::BSSF, Heuristic::BLSF, Heuristic::BAF] : [options.heuristic]
-        best_pages : Array(PageLayout)? = nil
-        best_score : {Int32, Int64, Int32, Int32}? = nil
+        candidates = build_layout_candidates(canonical_sprites, options)
+        two_phase = candidates.size > 1 && !options.pot? && options.compact?
+        screen_deep = !two_phase
+        evaluated = if candidates.size > 1 && options.jobs > 1
+                      Parallel.map(candidates, jobs: options.jobs) do |(cand_idx, sprites_order, heur)|
+                        cand_pages = layout_with_heuristic(sprites_order, bin_max_w, bin_max_h, padding, extrude, heur, options, deep_refine: screen_deep)
+                        {cand_idx, cand_pages}
+                      end
+                    else
+                      candidates.map do |(cand_idx, sprites_order, heur)|
+                        cand_pages = layout_with_heuristic(sprites_order, bin_max_w, bin_max_h, padding, extrude, heur, options, deep_refine: screen_deep)
+                        {cand_idx, cand_pages}
+                      end
+                    end
 
-        heuristics.each do |heur|
-          candidate_pages = layout_with_heuristic(canonical_sprites, bin_max_w, bin_max_h, padding, extrude, heur, options)
+        best_pages : Array(PageLayout)? = nil
+        best_score : {Int32, Int64, Int32, Int32, Int32}? = nil
+        evaluated.each do |(cand_idx, candidate_pages)|
           total_area = candidate_pages.sum { |page| page.width.to_i64 * page.height.to_i64 }
           max_dim = candidate_pages.max_of { |page| Math.max(page.width, page.height) }
           first_w = candidate_pages.first.width
-          score = {candidate_pages.size, total_area, max_dim, first_w}
+          score = {candidate_pages.size, total_area, max_dim, first_w, cand_idx}
           if best_score.nil? || score < best_score
             best_score = score
             best_pages = candidate_pages
@@ -835,6 +966,7 @@ module Strata
         end
 
         pages = best_pages || raise PackError.new("Failed to lay out atlas '#{options.name}'")
+        pages = refine_winning_pages(pages, bin_max_w, bin_max_h, padding, extrude, options) if two_phase
 
         out_dir_abs = File.expand_path(options.output_dir)
         manifest_abs = File.expand_path(File.join(out_dir_abs, "#{options.name}.json"))
@@ -863,9 +995,9 @@ module Strata
 
           comp_entries = [] of {String, String, String}
           comp_manifest_map = {} of String => String
-          if page_comp_map = companions
+          unless ordered_suffixes.empty?
             ordered_suffixes.each do |suf|
-              has_any = page.placements.any? { |placed| page_comp_map[placed.sprite.name]?.try(&.has_key?(suf)) == true }
+              has_any = page.placements.any? { |placed| placed.sprite.companions.try(&.has_key?(suf)) == true }
               next unless has_any
               comp_name = "#{options.name}_#{page_idx}#{suf}#{ext}"
               comp_path = File.expand_path(File.join(out_dir_abs, comp_name))
@@ -1039,12 +1171,17 @@ module Strata
         end
 
         indexed_pages = pages.map_with_index { |page, page_idx| {page_idx, page} }
-        encoded_pages = Parallel.map(indexed_pages, jobs: options.jobs) do |(page_idx, page)|
-          canvas = Luster::Image.new(page.width, page.height, Luster::ColorSpace::SRGB)
+        page_jobs = Math.max(1, Math.min(options.jobs, Math.min(pages.size, 4)))
+        encoded_pages = Parallel.map(indexed_pages, jobs: page_jobs) do |(page_idx, page)|
+          canvas = CrImage.nrgba(page.width, page.height)
           page.placements.each do |placed|
-            Transforms::Blit.blit_with_extrude(
-              canvas,
-              placed.sprite.image,
+            Transforms::Blit.blit_with_extrude_rgba8(
+              canvas.pix,
+              page.width,
+              page.height,
+              placed.sprite.image.pixels,
+              placed.sprite.image.width,
+              placed.sprite.image.height,
               placed.x,
               placed.y,
               extrude: extrude,
@@ -1052,50 +1189,59 @@ module Strata
             )
           end
           page_path = page_paths[page_idx]
-          Util.write_image_atomic(
+          Util.write_nrgba_atomic(
             page_path,
             canvas,
             options.format,
             options.quality,
             quantize_colors: options.quantize_colors,
             dither: options.dither?,
-            lossless: options.lossless?
+            lossless: options.lossless?,
+            png_level: options.png_level,
+            png_auto_palette: options.png_auto_palette?,
+            ktx2_mode: options.ktx2_mode,
+            generate_mipmaps: options.generate_mipmaps?
           )
 
-          if encode_comp_map = companions
-            page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
-              comp_canvas = Luster::Image.new(page.width, page.height, Luster::ColorSpace::SRGB)
-              is_norm_comp = NORMAL_SUFFIX_REGEX.matches?(suf)
-              page.placements.each do |placed|
-                next unless sprite_comps = encode_comp_map[placed.sprite.name]?
-                next unless comp_src = sprite_comps[suf]?
-                cropped_comp = crop_image_rect(comp_src, placed.sprite.bounds.crop)
-                Transforms::Blit.blit_with_extrude(
-                  comp_canvas,
-                  cropped_comp,
-                  placed.x,
-                  placed.y,
-                  extrude: extrude,
-                  rotated: placed.rotated,
-                  is_normal: is_norm_comp
-                )
-              end
-              comp_quant = is_norm_comp ? nil : options.quantize_colors
-              Util.write_image_atomic(
-                comp_path,
-                comp_canvas,
-                options.format,
-                options.quality,
-                quantize_colors: comp_quant,
-                dither: options.dither?,
-                lossless: options.lossless?
+          page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
+            comp_canvas = CrImage.nrgba(page.width, page.height)
+            is_norm_comp = NORMAL_SUFFIX_REGEX.matches?(suf)
+            page.placements.each do |placed|
+              next unless comp_src = placed.sprite.companions.try(&.[suf]?)
+              Transforms::Blit.blit_with_extrude_rgba8(
+                comp_canvas.pix,
+                page.width,
+                page.height,
+                comp_src.pixels,
+                comp_src.width,
+                comp_src.height,
+                placed.x,
+                placed.y,
+                extrude: extrude,
+                rotated: placed.rotated,
+                is_normal: is_norm_comp
               )
             end
+            comp_quant = is_norm_comp ? nil : options.quantize_colors
+            Util.write_nrgba_atomic(
+              comp_path,
+              comp_canvas,
+              options.format,
+              options.quality,
+              quantize_colors: comp_quant,
+              dither: options.dither?,
+              lossless: options.lossless?,
+              png_level: options.png_level,
+              png_auto_palette: (is_norm_comp ? false : options.png_auto_palette?),
+              ktx2_mode: options.ktx2_mode,
+              generate_mipmaps: options.generate_mipmaps?,
+              is_normal: is_norm_comp
+            )
           end
 
           mask_path : String? = nil
           if options.emit_caster_mask?
-            mask_img = build_caster_mask(canvas, options.caster_alpha_threshold)
+            mask_img = build_caster_mask_rgba8(canvas.pix, page.width, page.height, options.caster_alpha_threshold)
             mask = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_mask.png"))
             Util.write_gray_png_atomic(mask, mask_img)
             mask_path = mask
@@ -1103,17 +1249,17 @@ module Strata
 
           dbg_path : String? = nil
           if options.debug_overlay?
-            overlay = canvas.clone
+            overlay = CrImage::NRGBA.new(canvas.pix.dup, canvas.stride, canvas.rect)
             page.placements.each do |placed|
               rw = placed.rotated ? placed.sprite.image.height : placed.sprite.image.width
               rh = placed.rotated ? placed.sprite.image.width : placed.sprite.image.height
               if extrude > 0
-                Util.draw_rect_outline(overlay, placed.x - extrude, placed.y - extrude, rw + 2 * extrude, rh + 2 * extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
+                Util.draw_rect_outline_rgba8(overlay.pix, page.width, page.height, placed.x - extrude, placed.y - extrude, rw + 2 * extrude, rh + 2 * extrude, 1.0_f32, 0.9_f32, 0.0_f32, 1.0_f32)
               end
-              Util.draw_rect_outline(overlay, placed.x, placed.y, rw, rh, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
+              Util.draw_rect_outline_rgba8(overlay.pix, page.width, page.height, placed.x, placed.y, rw, rh, 0.0_f32, 1.0_f32, 0.2_f32, 1.0_f32)
             end
             dbg = File.expand_path(File.join(out_dir_abs, "#{options.name}_#{page_idx}_debug.png"))
-            Util.write_image_atomic(dbg, overlay, Luster::Format::PNG, 90)
+            Util.write_nrgba_atomic(dbg, overlay, Luster::Format::PNG, 90)
             dbg_path = dbg
           end
 
@@ -1138,7 +1284,21 @@ module Strata
           end
 
           base_info = page_infos[page_idx]
-          page_vram = Strata.estimate_vram_bytes(base_info.width, base_info.height)
+          page_vram = if options.format.ktx2? && options.ktx2_mode && !options.lossless?
+                        Strata.estimate_vram_bytes(
+                          base_info.width,
+                          base_info.height,
+                          has_alpha: true,
+                          vram_format: Luster::VramFormat::BC7,
+                          mipmaps: options.generate_mipmaps?
+                        )
+                      else
+                        Strata.estimate_vram_bytes(
+                          base_info.width,
+                          base_info.height,
+                          mipmaps: (options.format.gpu_container? && options.generate_mipmaps?)
+                        )
+                      end
           manifest_vram += page_vram
           manifest_file_size += page_file_size
           final_page_infos << PageInfo.new(
@@ -1229,6 +1389,7 @@ module Strata
         extrude : Int32,
         heuristic : Heuristic,
         options : PackOptions,
+        deep_refine : Bool = true,
       ) : Array(PageLayout)
         pages_placements = [] of Array(PlacedSprite)
         bins = [] of MaxRectsBin
@@ -1267,9 +1428,80 @@ module Strata
           )
         end
 
-        pages_placements.map do |placements|
-          compact_page(placements, bin_max_w, bin_max_h, padding, extrude, heuristic, options)
+        pages_placements.map_with_index do |placements, page_idx|
+          compact_page(
+            placements,
+            bin_max_w,
+            bin_max_h,
+            padding,
+            extrude,
+            heuristic,
+            options,
+            deep_refine: deep_refine,
+            is_last_page: page_idx == pages_placements.size - 1
+          )
         end
+      end
+
+      private def self.full_overflow_page?(
+        used_w : Int32,
+        used_h : Int32,
+        bin_max_w : Int32,
+        bin_max_h : Int32,
+        is_last_page : Bool,
+      ) : Bool
+        return false if is_last_page
+        used_w.to_i64 * used_h.to_i64 * 100 >= bin_max_w.to_i64 * bin_max_h.to_i64 * 90
+      end
+
+      private def self.refine_winning_pages(
+        pages : Array(PageLayout),
+        bin_max_w : Int32,
+        bin_max_h : Int32,
+        padding : Int32,
+        extrude : Int32,
+        options : PackOptions,
+      ) : Array(PageLayout)
+        tasks = [] of {Int32, Int32, Heuristic}
+        pages.each_with_index do |page, page_idx|
+          next if full_overflow_page?(page.width, page.height, bin_max_w, bin_max_h, page_idx == pages.size - 1)
+
+          heurs = if page.placements.size <= 350
+                    [Heuristic::BSSF, Heuristic::BLSF, Heuristic::BAF, Heuristic::CP]
+                  else
+                    [Heuristic::BSSF, Heuristic::BLSF, Heuristic::BAF]
+                  end
+          heurs.each_with_index do |heur, heur_idx|
+            tasks << {page_idx, heur_idx, heur}
+          end
+        end
+
+        refined = if tasks.size > 1 && options.jobs > 1
+                    Parallel.map(tasks, jobs: options.jobs) do |(page_idx, heur_idx, heur)|
+                      cand_page = compact_page(pages[page_idx].placements, bin_max_w, bin_max_h, padding, extrude, heur, options, deep_refine: true)
+                      {page_idx, heur_idx, cand_page}
+                    end
+                  else
+                    tasks.map do |(page_idx, heur_idx, heur)|
+                      cand_page = compact_page(pages[page_idx].placements, bin_max_w, bin_max_h, padding, extrude, heur, options, deep_refine: true)
+                      {page_idx, heur_idx, cand_page}
+                    end
+                  end
+
+        best_pages = pages.dup
+        best_scores = pages.map do |page|
+          {page.width.to_i64 * page.height.to_i64, Math.max(page.width, page.height), page.width, -1}
+        end
+
+        refined.each do |(page_idx, heur_idx, cand_page)|
+          score = {cand_page.width.to_i64 * cand_page.height.to_i64, Math.max(cand_page.width, cand_page.height), cand_page.width, heur_idx}
+          if score < best_scores[page_idx]
+            best_scores[page_idx] = score
+            best_pages[page_idx] = cand_page
+          end
+        end
+
+        best_pages
       end
 
       private def self.compact_page(
@@ -1280,6 +1512,8 @@ module Strata
         extrude : Int32,
         heuristic : Heuristic,
         options : PackOptions,
+        deep_refine : Bool = true,
+        is_last_page : Bool = true,
       ) : PageLayout
         used_w, used_h = used_bounds(placements, extrude)
         if options.pot?
@@ -1316,6 +1550,7 @@ module Strata
           PageLayout.new(placements, base_w, base_h)
         else
           return PageLayout.new(placements, used_w, used_h) unless options.compact?
+          return PageLayout.new(placements, used_w, used_h) if full_overflow_page?(used_w, used_h, bin_max_w, bin_max_h, is_last_page)
 
           page_sprites = placements.map(&.sprite)
           best_placements = placements
@@ -1323,20 +1558,41 @@ module Strata
           best_h = used_h
           best_score = {used_w.to_i64 * used_h.to_i64, Math.max(used_w, used_h), used_w}
 
-          total_slot_area = page_sprites.sum do |sprite|
-            (sprite.image.width + 2 * extrude).to_i64 * (sprite.image.height + 2 * extrude).to_i64
+          padded_area = page_sprites.sum do |sprite|
+            (sprite.image.width + 2 * extrude + padding).to_i64 * (sprite.image.height + 2 * extrude + padding).to_i64
           end
           min_w = page_sprites.max_of do |sprite|
             sw = sprite.image.width + 2 * extrude
             sh = sprite.image.height + 2 * extrude
             options.allow_rotation? ? Math.min(sw, sh) : sw
           end
-          sqrt_w = Math.sqrt(total_slot_area.to_f64)
-          width_candidates = [
-            sqrt_w.ceil.to_i32,
-            (sqrt_w * 1.1).ceil.to_i32,
-            (sqrt_w * 1.25).ceil.to_i32,
-          ].map(&.clamp(min_w, bin_max_w)).uniq!
+          min_h = page_sprites.max_of do |sprite|
+            sw = sprite.image.width + 2 * extrude
+            sh = sprite.image.height + 2 * extrude
+            options.allow_rotation? ? Math.min(sw, sh) : sh
+          end
+          sqrt_w = Math.sqrt(padded_area.to_f64)
+          width_candidates = if deep_refine
+                               [
+                                 (sqrt_w * 0.85).ceil.to_i32,
+                                 (sqrt_w * 0.92).ceil.to_i32,
+                                 (sqrt_w * 0.96).ceil.to_i32,
+                                 sqrt_w.ceil.to_i32,
+                                 (sqrt_w * 1.04).ceil.to_i32,
+                                 (sqrt_w * 1.08).ceil.to_i32,
+                                 (sqrt_w * 1.15).ceil.to_i32,
+                                 (sqrt_w * 1.25).ceil.to_i32,
+                                 (sqrt_w * 1.40).ceil.to_i32,
+                                 (padded_area.to_f64 / bin_max_h.to_f64).ceil.to_i32,
+                                 used_w,
+                               ]
+                             else
+                               [
+                                 sqrt_w.ceil.to_i32,
+                                 (sqrt_w * 1.10).ceil.to_i32,
+                                 (sqrt_w * 1.25).ceil.to_i32,
+                               ]
+                             end.map(&.clamp(min_w, bin_max_w)).uniq!
 
           width_candidates.each do |cand_w|
             next unless repacked = try_pack_single_page(page_sprites, cand_w, bin_max_h, padding, extrude, heuristic, options.allow_rotation?)
@@ -1350,8 +1606,126 @@ module Strata
             end
           end
 
+          if deep_refine
+            best_placements, best_w, best_h = refine_compact_dims(
+              page_sprites,
+              best_placements,
+              best_w,
+              best_h,
+              best_score,
+              min_w,
+              min_h,
+              padded_area,
+              padding,
+              extrude,
+              heuristic,
+              options.allow_rotation?
+            )
+          end
+
           PageLayout.new(best_placements, best_w, best_h)
         end
+      end
+
+      private def self.build_layout_candidates(
+        canonical_sprites : Array(PreparedSprite),
+        options : PackOptions,
+      ) : Array({Int32, Array(PreparedSprite), Heuristic})
+        unless options.heuristic.best?
+          return [{0, canonical_sprites, options.heuristic}]
+        end
+
+        sort_orders = [canonical_sprites]
+        area_sorted = canonical_sprites.sort do |a, b|
+          cmp = b.image.width.to_i64 * b.image.height <=> a.image.width.to_i64 * a.image.height
+          cmp = Math.max(b.image.width, b.image.height) <=> Math.max(a.image.width, a.image.height) if cmp == 0
+          cmp == 0 ? (a.name <=> b.name) : cmp
+        end
+        sort_orders << area_sorted if area_sorted != canonical_sprites
+
+        perim_sorted = canonical_sprites.sort do |a, b|
+          cmp = (b.image.width + b.image.height) <=> (a.image.width + a.image.height)
+          cmp = Math.max(b.image.width, b.image.height) <=> Math.max(a.image.width, a.image.height) if cmp == 0
+          cmp == 0 ? (a.name <=> b.name) : cmp
+        end
+        sort_orders << perim_sorted if sort_orders.none? { |ord| ord == perim_sorted }
+
+        heurs = if canonical_sprites.size <= 350
+                  [Heuristic::BSSF, Heuristic::BLSF, Heuristic::BAF, Heuristic::CP]
+                else
+                  [Heuristic::BSSF, Heuristic::BLSF, Heuristic::BAF]
+                end
+
+        candidates = [] of {Int32, Array(PreparedSprite), Heuristic}
+        idx = 0
+        sort_orders.each do |order|
+          heurs.each do |heur|
+            candidates << {idx, order, heur}
+            idx += 1
+          end
+        end
+        candidates
+      end
+
+      private def self.refine_compact_dims(
+        page_sprites : Array(PreparedSprite),
+        best_placements : Array(PlacedSprite),
+        best_w : Int32,
+        best_h : Int32,
+        best_score : {Int64, Int32, Int32},
+        min_w : Int32,
+        min_h : Int32,
+        padded_area : Int64,
+        padding : Int32,
+        extrude : Int32,
+        heuristic : Heuristic,
+        allow_rotation : Bool,
+      ) : {Array(PlacedSprite), Int32, Int32}
+        # Binary-search tighter height at current best_w
+        lo_h = Math.max(min_h, (padded_area.to_f64 / Math.max(1, best_w).to_f64).ceil.to_i32 - padding)
+        hi_h = best_h - 1
+        steps = 0
+        while lo_h <= hi_h && steps < 7
+          mid_h = (lo_h + hi_h) // 2
+          if repacked = try_pack_single_page(page_sprites, best_w, mid_h, padding, extrude, heuristic, allow_rotation)
+            cw, ch = used_bounds(repacked, extrude)
+            score = {cw.to_i64 * ch.to_i64, Math.max(cw, ch), cw}
+            if score < best_score
+              best_score = score
+              best_placements = repacked
+              best_w = cw
+              best_h = ch
+            end
+            hi_h = ch - 1
+          else
+            lo_h = mid_h + 1
+          end
+          steps += 1
+        end
+
+        # Binary-search tighter width at current best_h
+        lo_w = Math.max(min_w, (padded_area.to_f64 / Math.max(1, best_h).to_f64).ceil.to_i32 - padding)
+        hi_w = best_w - 1
+        steps = 0
+        while lo_w <= hi_w && steps < 7
+          mid_w = (lo_w + hi_w) // 2
+          if repacked = try_pack_single_page(page_sprites, mid_w, best_h, padding, extrude, heuristic, allow_rotation)
+            cw, ch = used_bounds(repacked, extrude)
+            score = {cw.to_i64 * ch.to_i64, Math.max(cw, ch), cw}
+            if score < best_score
+              best_score = score
+              best_placements = repacked
+              best_w = cw
+              best_h = ch
+            end
+            hi_w = cw - 1
+          else
+            lo_w = mid_w + 1
+          end
+          steps += 1
+        end
+
+        {best_placements, best_w, best_h}
       end
 
       private def self.try_pack_single_page(
@@ -1442,7 +1816,7 @@ module Strata
       end
 
       private def self.build_sprite_entry(
-        prep : PreparedSprite,
+        prep : PreparedSprite | AliasSprite,
         page_idx : Int32,
         region : Rect,
         rotated : Bool,
@@ -1477,57 +1851,33 @@ module Strata
         )
       end
 
-      private def self.build_caster_mask(canvas : Luster::Image, alpha_threshold : UInt8) : CrImage::Gray
-        w = canvas.width
-        h = canvas.height
+      private def self.build_caster_mask_rgba8(pix : Bytes, w : Int32, h : Int32, alpha_threshold : UInt8) : CrImage::Gray
         mask = CrImage::Gray.new(CrImage.rect(0, 0, w, h))
-        src_pix = canvas.pixels
         dst_pix = mask.pix
         total = w * h
         i = 0
         while i < total
-          alpha_u8 = Luster::Codec::Binary.float_to_u8(src_pix[i * 4 + 3])
-          dst_pix[i] = alpha_u8 >= alpha_threshold ? 255_u8 : 0_u8
+          dst_pix[i] = pix[i * 4 + 3] >= alpha_threshold ? 255_u8 : 0_u8
           i += 1
         end
         mask
       end
 
-      private def self.crop_image_rect(img : Luster::Image, rect : Rect) : Luster::Image
-        return img.clone if rect.x == 0 && rect.y == 0 && rect.w == img.width && rect.h == img.height
-        out = Luster::Image.new(rect.w, rect.h, img.color_space)
-        src_pix = img.pixels
-        dst_pix = out.pixels
-        src_w = img.width
-        row_bytes = rect.w * 4
-        y = 0
-        while y < rect.h
-          src_off = ((rect.y + y) * src_w + rect.x) * 4
-          dst_off = y * row_bytes
-          dst_pix[dst_off, row_bytes].copy_from(src_pix[src_off, row_bytes])
-          y += 1
-        end
-        out
-      end
-
-      private def self.hash_image(image : Luster::Image) : String
+      private def self.hash_rgba8(image : Rgba8Image) : String
         digest = Digest::SHA256.new
-        digest.update("#{image.width}x#{image.height}:")
-        digest.update(image.pixels.to_unsafe_bytes)
+        image.update_digest(digest)
         digest.final.hexstring
       end
 
-      private def self.hash_image_with_companions(
-        image : Luster::Image,
-        companions : Hash(String, Luster::Image),
+      private def self.hash_rgba8_with_companions(
+        image : Rgba8Image,
+        companions : Hash(String, Rgba8Image),
       ) : String
         digest = Digest::SHA256.new
-        digest.update("#{image.width}x#{image.height}:")
-        digest.update(image.pixels.to_unsafe_bytes)
+        image.update_digest(digest)
         companions.keys.sort!.each do |suf|
-          comp = companions[suf]
-          digest.update("|#{suf}:#{comp.width}x#{comp.height}:")
-          digest.update(comp.pixels.to_unsafe_bytes)
+          digest.update("|#{suf}:")
+          companions[suf].update_digest(digest)
         end
         digest.final.hexstring
       end

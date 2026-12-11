@@ -136,7 +136,7 @@ describe "Strata Cooker, Checker, Godot 2D ImportAuditor, and CLI" do
       res.metrics.transparent_pixels.should eq(32)
 
       expect_raises(Strata::ValidationError, /Unsupported 2D output format/) do
-        Strata::Cooker.cook_file(raw_png, File.join(dir, "bad.ktx2"), Strata::CookOptions.new(format: Luster::Format::KTX2))
+        Strata::Cooker.cook_file(raw_png, File.join(dir, "bad.hdr"), Strata::CookOptions.new(format: Luster::Format::HDR))
       end
 
       Strata::Transforms::Resize::Filter.parse("point").should eq(Strata::Transforms::Resize::Filter::Nearest)

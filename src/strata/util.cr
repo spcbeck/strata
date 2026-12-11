@@ -1,6 +1,7 @@
 require "crimage"
 require "luster"
 require "random/secure"
+require "./codec/fast_png"
 require "./transforms/quantize"
 
 module Strata
@@ -31,16 +32,22 @@ module Strata
       dither : Bool = true,
       lossless : Bool = false,
       strip_opaque_alpha : Bool = false,
+      png_level : PngCompressionLevel = PngCompressionLevel::Default,
+      png_auto_palette : Bool = false,
+      ktx2_mode : Luster::Ktx2Mode? = nil,
+      generate_mipmaps : Bool = false,
+      is_normal : Bool = false,
     ) : Nil
       dir = File.dirname(path)
       Strata.mkdir_p(dir) unless dir.empty? || dir == "."
       tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
       begin
         encoded_image = (strip_opaque_alpha && opaque_alpha?(image)) ? normalize_opaque_alpha(image) : image
-        if format.png? && (colors = quantize_colors)
-          File.open(tmp, "wb") do |file|
-            Transforms::Quantize.write_indexed_png(file, encoded_image, max_colors: colors, dither: dither)
-          end
+        if format.png?
+          nrgba = Luster::Codec::CrImageAdapter.to_nrgba(encoded_image)
+          write_png_nrgba_file(tmp, nrgba, quantize_colors, dither, png_level, png_auto_palette)
+        elsif format.gpu_container?
+          write_gpu_container_file(tmp, encoded_image, format, quality, lossless, ktx2_mode, generate_mipmaps, is_normal)
         else
           effective_quality = (format.web_p? && lossless) ? 100 : quality
           webp_lossless : Bool? = lossless ? true : nil
@@ -50,6 +57,122 @@ module Strata
       rescue ex
         File.delete(tmp) if File.file?(tmp)
         raise ex
+      end
+    end
+
+    def self.write_nrgba_atomic(
+      path : String,
+      nrgba : CrImage::NRGBA,
+      format : Luster::Format,
+      quality : Int32,
+      quantize_colors : Int32? = nil,
+      dither : Bool = true,
+      lossless : Bool = false,
+      png_level : PngCompressionLevel = PngCompressionLevel::Default,
+      png_auto_palette : Bool = false,
+      ktx2_mode : Luster::Ktx2Mode? = nil,
+      generate_mipmaps : Bool = false,
+      is_normal : Bool = false,
+    ) : Nil
+      dir = File.dirname(path)
+      Strata.mkdir_p(dir) unless dir.empty? || dir == "."
+      tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
+      begin
+        if format.png?
+          write_png_nrgba_file(tmp, nrgba, quantize_colors, dither, png_level, png_auto_palette)
+        elsif format.jpeg?
+          File.open(tmp, "wb") { |file| CrImage::JPEG.write(file, nrgba, quality.clamp(1, 100)) }
+        elsif format.web_p? && (lossless || quality >= 100)
+          File.open(tmp, "wb") { |file| CrImage::WEBP.write(file, nrgba, CrImage::WEBP::Options.new(quality: 100)) }
+        elsif format.gpu_container?
+          cs = is_normal ? Luster::ColorSpace::Linear : Luster::ColorSpace::SRGB
+          encoded_image = Luster::Codec::CrImageAdapter.from_crimage(nrgba, cs)
+          write_gpu_container_file(tmp, encoded_image, format, quality, lossless, ktx2_mode, generate_mipmaps, is_normal)
+        else
+          encoded_image = Luster::Codec::CrImageAdapter.from_crimage(nrgba, Luster::ColorSpace::SRGB)
+          effective_quality = (format.web_p? && lossless) ? 100 : quality
+          webp_lossless : Bool? = lossless ? true : nil
+          Luster.write(tmp, encoded_image, format: format, quality: effective_quality, lossless: webp_lossless)
+        end
+        File.rename(tmp, path)
+      rescue ex
+        File.delete(tmp) if File.file?(tmp)
+        raise ex
+      end
+    end
+
+    private def self.write_png_nrgba_file(
+      tmp_path : String,
+      nrgba : CrImage::NRGBA,
+      quantize_colors : Int32?,
+      dither : Bool,
+      png_level : PngCompressionLevel,
+      png_auto_palette : Bool,
+    ) : Nil
+      w = nrgba.bounds.width
+      h = nrgba.bounds.height
+      if colors = quantize_colors
+        File.open(tmp_path, "wb") do |file|
+          Transforms::Quantize.write_indexed_png_rgba8(
+            file,
+            nrgba.pix,
+            w,
+            h,
+            max_colors: colors,
+            dither: dither,
+            png_level: png_level
+          )
+        end
+      elsif png_auto_palette && (pal = Transforms::Quantize.try_exact_paletted_rgba8(nrgba.pix, w, h))
+        File.open(tmp_path, "wb") do |file|
+          Codec::FastPng.write_paletted(file, pal, png_level)
+        end
+      else
+        File.open(tmp_path, "wb") do |file|
+          Codec::FastPng.write_nrgba(file, nrgba, png_level)
+        end
+      end
+    end
+
+    private def self.write_gpu_container_file(
+      tmp_path : String,
+      image : Luster::Image,
+      format : Luster::Format,
+      quality : Int32,
+      lossless : Bool,
+      ktx2_mode : Luster::Ktx2Mode?,
+      generate_mipmaps : Bool,
+      is_normal : Bool,
+    ) : Nil
+      if format.ktx2? && (mode = ktx2_mode) && !lossless
+        File.open(tmp_path, "wb") do |file|
+          Luster::Codec::BasisU.encode_ktx2(
+            image,
+            file,
+            mode: mode,
+            is_data: is_normal,
+            is_normal: is_normal,
+            quality: quality,
+            gen_mips: generate_mipmaps
+          )
+        end
+        return
+      end
+
+      mips = generate_mipmaps ? Luster::Transforms::Mips.generate(image, normal_map: is_normal) : [image]
+      px_fmt = is_normal ? Luster::GPUPixelFormat::RGBA8Unorm : Luster::GPUPixelFormat::RGBA8SRGB
+      File.open(tmp_path, "wb") do |file|
+        if format.ktx2?
+          Luster.encode_gpu_container(
+            mips,
+            file,
+            Luster::Format::KTX2,
+            pixel_format: px_fmt,
+            supercompression: Luster::Codec::KTX2::Supercompression::Zlib
+          )
+        else
+          Luster.encode_gpu_container(mips, file, Luster::Format::DDS, pixel_format: px_fmt)
+        end
       end
     end
 
@@ -125,6 +248,63 @@ module Strata
         next if y < 0 || y >= ih
         image.set_pixel(x0, y, r, g, b, a) if x0 >= 0 && x0 < iw
         image.set_pixel(x1, y, r, g, b, a) if x1 >= 0 && x1 < iw
+      end
+    end
+
+    def self.draw_rect_outline_rgba8(
+      pix : Bytes,
+      iw : Int32,
+      ih : Int32,
+      x0 : Int32,
+      y0 : Int32,
+      w : Int32,
+      h : Int32,
+      r : Float32,
+      g : Float32,
+      b : Float32,
+      a : Float32,
+    ) : Nil
+      return if w <= 0 || h <= 0
+      r_u8 = Luster::ColorSpace.linear_to_srgb_u8(r)
+      g_u8 = Luster::ColorSpace.linear_to_srgb_u8(g)
+      b_u8 = Luster::ColorSpace.linear_to_srgb_u8(b)
+      a_u8 = Luster::Codec::Binary.float_to_u8(a)
+      x1 = x0 + w - 1
+      y1 = y0 + h - 1
+
+      (x0..x1).each do |x|
+        next if x < 0 || x >= iw
+        if y0 >= 0 && y0 < ih
+          off = (y0 * iw + x) * 4
+          pix[off] = r_u8
+          pix[off + 1] = g_u8
+          pix[off + 2] = b_u8
+          pix[off + 3] = a_u8
+        end
+        if y1 >= 0 && y1 < ih
+          off = (y1 * iw + x) * 4
+          pix[off] = r_u8
+          pix[off + 1] = g_u8
+          pix[off + 2] = b_u8
+          pix[off + 3] = a_u8
+        end
+      end
+      (y0..y1).each do |y|
+        next if y < 0 || y >= ih
+        if x0 >= 0 && x0 < iw
+          off = (y * iw + x0) * 4
+          pix[off] = r_u8
+          pix[off + 1] = g_u8
+          pix[off + 2] = b_u8
+          pix[off + 3] = a_u8
+        end
+        if x1 >= 0 && x1 < iw
+          off = (y * iw + x1) * 4
+          pix[off] = r_u8
+          pix[off + 1] = g_u8
+          pix[off + 2] = b_u8
+          pix[off + 3] = a_u8
+        end
       end
     end
 

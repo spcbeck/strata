@@ -107,12 +107,16 @@ module Strata
         opts.banner = "Usage: strata cook <input_file_or_dir> (-o <output_file_or_dir> | --in-place) [options]"
         opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
         opts.on("--in-place", "Overwrite input file(s) atomically in place (cannot combine with -o)") { in_place = true }
-        opts.on("--format FMT", "Output format: png, webp, jpg, or tga") do |v|
+        opts.on("--format FMT", "Output format: png, webp, jpg, tga, ktx2, or dds") do |v|
           opts_cfg.format = Strata.parse_output_format(v)
           format_specified = true
         end
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
-        opts.on("--lossless", "Use lossless encoding when supported (e.g. WebP)") { opts_cfg.lossless = true }
+        opts.on("--lossless", "Use lossless encoding when supported (e.g. WebP, KTX2)") { opts_cfg.lossless = true }
+        opts.on("--png-level LEVEL", "PNG compression level: fast, default, or best (default: default)") { |v| opts_cfg.png_level = PngCompressionLevel.parse(v) }
+        opts.on("--png-auto-palette", "Losslessly write 8-bit indexed PNG when <= 256 unique colors") { opts_cfg.png_auto_palette = true }
+        opts.on("--ktx2-mode MODE", "BasisU KTX2 compression mode: auto, uastc, or etc1s") { |v| opts_cfg.ktx2_mode = Luster::Ktx2Mode.parse(v) }
+        opts.on("--mipmaps", "Generate mipmap chain for KTX2/DDS GPU containers") { opts_cfg.generate_mipmaps = true }
         opts.on("--strip-opaque-alpha", "Write 24-bit RGB PNG/WebP when all pixels have alpha == 255") { opts_cfg.strip_opaque_alpha = true }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
         opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
@@ -259,9 +263,13 @@ module Strata
         opts.on("--no-bleed", "Disable alpha-edge RGB bleed") { opts_cfg.bleed = false }
         opts.on("--bleed-radius PX", "Alpha-bleed dilation radius in pixels (default: 4)") { |v| opts_cfg.bleed_radius = v.to_i32 }
         opts.on("--pot", "Snap page dimensions up to power-of-two") { opts_cfg.pot = true }
-        opts.on("--format FMT", "Page image format: png, webp, jpg, or tga (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
+        opts.on("--format FMT", "Page image format: png, webp, jpg, tga, ktx2, or dds (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
-        opts.on("--lossless", "Use lossless encoding when supported (e.g. WebP)") { opts_cfg.lossless = true }
+        opts.on("--lossless", "Use lossless encoding when supported (e.g. WebP, KTX2)") { opts_cfg.lossless = true }
+        opts.on("--png-level LEVEL", "PNG compression level: fast, default, or best (default: default)") { |v| opts_cfg.png_level = PngCompressionLevel.parse(v) }
+        opts.on("--png-auto-palette", "Losslessly write 8-bit indexed PNG when <= 256 unique colors") { opts_cfg.png_auto_palette = true }
+        opts.on("--ktx2-mode MODE", "BasisU KTX2 compression mode: auto, uastc, or etc1s") { |v| opts_cfg.ktx2_mode = Luster::Ktx2Mode.parse(v) }
+        opts.on("--mipmaps", "Generate mipmap chain for KTX2/DDS GPU containers") { opts_cfg.generate_mipmaps = true }
         opts.on("--emit-anchor-metrics", "Emit per-sprite opaque_bounds, foot_y, and foot_frac in atlas JSON") { opts_cfg.emit_anchor_metrics = true }
         opts.on("--anchor-alpha-threshold N", "UInt8 alpha threshold [0..255] for anchor metrics (default: 200)") { |v| opts_cfg.anchor_alpha_threshold = parse_u8_flag("--anchor-alpha-threshold", v) }
         opts.on("--anchor-min-row-pixels N", "Minimum opaque pixels per row for foot_y (default: 2)") { |v| opts_cfg.anchor_min_row_pixels = v.to_i32 }
@@ -293,7 +301,7 @@ module Strata
         opts.on("--sheet-spacing PX", "Spritesheet cell spacing in pixels") { |v| slice_opts.spacing = v.to_i32 }
         opts.on("--prefix NAME", "Frame prefix when packing a sheet file") { |v| slice_opts.prefix = v }
         opts.on("--keep-empty", "Keep empty frames when packing a sheet file") { slice_opts.skip_empty = false }
-        opts.on("--heuristic NAME", "MaxRects heuristic: bssf, blsf, baf, or best (default: best)") { |v| opts_cfg.heuristic = Atlas::Heuristic.parse(v) }
+        opts.on("--heuristic NAME", "MaxRects heuristic: bssf, blsf, baf, cp, or best (default: best)") { |v| opts_cfg.heuristic = Atlas::Heuristic.parse(v) }
         opts.on("--no-compact", "Disable compact auto-sizing") { opts_cfg.compact = false }
         opts.on("--no-deduplicate", "Disable duplicate sprite aliasing") { opts_cfg.deduplicate = false }
         opts.on("--allow-rotation", "Allow 90-degree sprite rotation in atlas pages") { opts_cfg.allow_rotation = true }
@@ -458,9 +466,13 @@ module Strata
         opts.on("--bleed-radius PX", "Alpha-bleed dilation radius in pixels (default: 4)") { |v| opts_cfg.bleed_radius = v.to_i32 }
         opts.on("--alpha-threshold VAL", "Alpha threshold for empty skip & bleed [0..1]") { |v| opts_cfg.alpha_threshold = v.to_f32 }
         opts.on("--pot", "Snap tileset texture dimensions up to power-of-two") { opts_cfg.pot = true }
-        opts.on("--format FMT", "Output image format: png, webp, jpg, or tga (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
+        opts.on("--format FMT", "Output image format: png, webp, jpg, tga, ktx2, or dds (default: png)") { |v| opts_cfg.format = Strata.parse_output_format(v) }
         opts.on("--quality Q", "Encoder quality [1..100]") { |v| opts_cfg.quality = v.to_i32 }
-        opts.on("--lossless", "Use lossless encoding when supported (e.g. WebP)") { opts_cfg.lossless = true }
+        opts.on("--lossless", "Use lossless encoding when supported (e.g. WebP, KTX2)") { opts_cfg.lossless = true }
+        opts.on("--png-level LEVEL", "PNG compression level: fast, default, or best (default: default)") { |v| opts_cfg.png_level = PngCompressionLevel.parse(v) }
+        opts.on("--png-auto-palette", "Losslessly write 8-bit indexed PNG when <= 256 unique colors") { opts_cfg.png_auto_palette = true }
+        opts.on("--ktx2-mode MODE", "BasisU KTX2 compression mode: auto, uastc, or etc1s") { |v| opts_cfg.ktx2_mode = Luster::Ktx2Mode.parse(v) }
+        opts.on("--mipmaps", "Generate mipmap chain for KTX2/DDS GPU containers") { opts_cfg.generate_mipmaps = true }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
         opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
         opts.on("--res-root PATH", "Godot 4 res:// root for .tres emission") { |v| opts_cfg.res_root = v }

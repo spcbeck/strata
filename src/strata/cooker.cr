@@ -49,6 +49,10 @@ module Strata
     property overlay_fit : Transforms::LookDev::OverlayFit
     property? strip_opaque_alpha : Bool
     property cache_dir : String?
+    property png_level : PngCompressionLevel
+    property? png_auto_palette : Bool
+    property ktx2_mode : Luster::Ktx2Mode?
+    property? generate_mipmaps : Bool
 
     def initialize(
       @format : Luster::Format = Luster::Format::PNG,
@@ -88,11 +92,17 @@ module Strata
       overlay_fit : Transforms::LookDev::OverlayFit | String = Transforms::LookDev::OverlayFit::Stretch,
       @strip_opaque_alpha : Bool = false,
       @cache_dir : String? = nil,
+      png_level : PngCompressionLevel | String = PngCompressionLevel::Default,
+      @png_auto_palette : Bool = false,
+      ktx2_mode : (Luster::Ktx2Mode | String)? = nil,
+      @generate_mipmaps : Bool = false,
     )
       @filter = filter.is_a?(Transforms::Resize::Filter) ? filter : Transforms::Resize::Filter.parse(filter)
       @pot_mode = pot_mode.is_a?(Transforms::Resize::PotMode) ? pot_mode : Transforms::Resize::PotMode.parse(pot_mode)
       @fit_mode = fit_mode.is_a?(Transforms::Resize::FitMode) ? fit_mode : Transforms::Resize::FitMode.parse(fit_mode)
       @overlay_fit = overlay_fit.is_a?(Transforms::LookDev::OverlayFit) ? overlay_fit : Transforms::LookDev::OverlayFit.parse(overlay_fit)
+      @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
+      @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
     end
 
     def filter=(value : String) : Transforms::Resize::Filter
@@ -109,6 +119,14 @@ module Strata
 
     def overlay_fit=(value : String) : Transforms::LookDev::OverlayFit
       @overlay_fit = Transforms::LookDev::OverlayFit.parse(value)
+    end
+
+    def png_level=(value : String) : PngCompressionLevel
+      @png_level = PngCompressionLevel.parse(value)
+    end
+
+    def ktx2_mode=(value : String?) : Luster::Ktx2Mode?
+      @ktx2_mode = value ? Luster::Ktx2Mode.parse(value) : nil
     end
 
     def shadow_active? : Bool
@@ -152,6 +170,10 @@ module Strata
         @dither,
         @lossless,
         @strip_opaque_alpha,
+        @png_level.label,
+        @png_auto_palette,
+        @ktx2_mode.try(&.label),
+        @generate_mipmaps,
       ].join("|")
     end
   end
@@ -352,7 +374,11 @@ module Strata
         quantize_colors: options.quantize_colors,
         dither: options.dither?,
         lossless: options.lossless?,
-        strip_opaque_alpha: options.strip_opaque_alpha?
+        strip_opaque_alpha: options.strip_opaque_alpha?,
+        png_level: options.png_level,
+        png_auto_palette: options.png_auto_palette?,
+        ktx2_mode: options.ktx2_mode,
+        generate_mipmaps: options.generate_mipmaps?
       )
       info = Luster.inspect_file(output_path)
       metrics = Transforms::Trim.analyze(

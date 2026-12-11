@@ -9,10 +9,10 @@ Upcoming visual-quality and engine-integration milestones for `strata`.
 - Anti-aliased SDF rounded corners (`corner_radius`)
 - Silhouette outlines (`outline_width`, `outline_color`, `outline_expand`) and Gaussian drop shadows (`shadow_offset_x`, `shadow_offset_y`, `shadow_blur`, `shadow_color`, `shadow_expand`)
 
-## 2. Paired Multi-Channel Atlases & Godot 4 `CanvasTexture` Emission
-- Discover and pack paired map layers (`*_normal`, `*_specular`, `*_emissive`) alongside base albedo sprites using identical MaxRects coordinates and rotation flags so `AtlasTexture` regions stay lock-stepped across channels.
-- Optional 2D height-to-normal / Sobel bevel normal generation for flat painted sprites and UI badges that lack hand-authored normal maps.
-- Emit Godot 4 `CanvasTexture` `.tres` resources pairing `diffuse_texture`, `normal_texture`, and `specular_texture` so 2D sprites receive dynamic 2D rim/directional lighting out of the box.
+## 2. Paired Multi-Channel Atlases & Godot 4 `CanvasTexture` Emission *(Partially Implemented)*
+- [x] Discover and pack paired map layers (`--companion-suffix`, e.g. `_n`, `_s`) alongside base albedo sprites using identical MaxRects coordinates and crop bounds (with tangent-space normal vector rotation when rotated).
+- [x] Emit Godot 4 `CanvasTexture` `.tres` resources (`--godot-canvas-texture`) pairing `diffuse_texture`, `normal_texture`, and `specular_texture` so 2D sprites receive dynamic 2D rim/directional lighting out of the box.
+- [ ] Optional 2D height-to-normal / Sobel bevel normal generation for flat painted sprites and UI badges that lack hand-authored normal maps.
 
 ## 3. SDF / MSDF Icon Generation
 - Single-channel Signed Distance Field (SDF) and Multi-Channel SDF (MSDF) baking for HUD emblems, reticles, faction crests, and crisp UI vector badges.

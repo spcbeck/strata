@@ -1,5 +1,6 @@
 require "crimage"
 require "luster"
+require "../codec/fast_png"
 require "../errors"
 
 module Strata
@@ -13,14 +14,27 @@ module Strata
         max_colors : Int32 = 256,
         dither : Bool = true,
       ) : CrImage::Paletted
+        quantize_rgba8_to_paletted(
+          slice_to_srgb_rgba8(image),
+          image.width,
+          image.height,
+          max_colors: max_colors,
+          dither: dither
+        )
+      end
+
+      def self.quantize_rgba8_to_paletted(
+        rgba : Bytes,
+        w : Int32,
+        h : Int32,
+        max_colors : Int32 = 256,
+        dither : Bool = true,
+      ) : CrImage::Paletted
         if max_colors < 2 || max_colors > 256
           raise ValidationError.new("quantize_colors must be between 2 and 256 (got #{max_colors})")
         end
 
-        w = image.width
-        h = image.height
         total = w * h
-        rgba = slice_to_srgb_rgba8(image)
 
         histogram = {} of UInt32 => Int32
         i = 0
@@ -53,7 +67,9 @@ module Strata
         palette_tuples = [] of {UInt8, UInt8, UInt8, UInt8}
         palette_tuples << {0_u8, 0_u8, 0_u8, 0_u8} if has_transparent
         if target_opaque > 0 && !opaque_colors.empty?
-          palette_tuples.concat(median_cut(opaque_colors, target_opaque))
+          initial = median_cut(opaque_colors, target_opaque)
+          refined = refine_palette_oklab(opaque_colors, initial, iterations: 5)
+          palette_tuples.concat(refined)
         end
 
         pal_colors = palette_tuples.map do |(r, g, b, a)|
@@ -71,14 +87,52 @@ module Strata
         CrImage::Paletted.new(indices, w, CrImage.rect(0, 0, w, h), palette)
       end
 
+      def self.try_exact_paletted_rgba8(
+        rgba : Bytes,
+        w : Int32,
+        h : Int32,
+        max_colors : Int32 = 256,
+      ) : CrImage::Paletted?
+        if max_colors < 2 || max_colors > 256
+          raise ValidationError.new("quantize_colors must be between 2 and 256 (got #{max_colors})")
+        end
+
+        total = w * h
+        histogram = {} of UInt32 => Int32
+        i = 0
+        while i < total
+          off = i * 4
+          key = pack_rgba(rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3])
+          histogram[key] = (histogram[key]? || 0) + 1
+          return if histogram.size > max_colors
+          i += 1
+        end
+
+        exact_paletted(rgba, w, h, histogram)
+      end
+
       def self.write_indexed_png(
         io : IO,
         image : Luster::Image,
         max_colors : Int32 = 256,
         dither : Bool = true,
+        png_level : PngCompressionLevel = PngCompressionLevel::Default,
       ) : Nil
         paletted = quantize_to_paletted(image, max_colors: max_colors, dither: dither)
-        CrImage::PNG.write(io, paletted)
+        Codec::FastPng.write_paletted(io, paletted, png_level)
+      end
+
+      def self.write_indexed_png_rgba8(
+        io : IO,
+        rgba : Bytes,
+        w : Int32,
+        h : Int32,
+        max_colors : Int32 = 256,
+        dither : Bool = true,
+        png_level : PngCompressionLevel = PngCompressionLevel::Default,
+      ) : Nil
+        paletted = quantize_rgba8_to_paletted(rgba, w, h, max_colors: max_colors, dither: dither)
+        Codec::FastPng.write_paletted(io, paletted, png_level)
       end
 
       private def self.slice_to_srgb_rgba8(image : Luster::Image) : Bytes
@@ -247,6 +301,109 @@ module Strata
         {best_axis, best_span}
       end
 
+      private def self.rgba_to_oklab(
+        r : UInt8,
+        g : UInt8,
+        b : UInt8,
+        a : UInt8,
+        srgb_lut : ::Slice(Float32),
+      ) : {Float32, Float32, Float32, Float32}
+        lr = srgb_lut.unsafe_fetch(r.to_i32)
+        lg = srgb_lut.unsafe_fetch(g.to_i32)
+        lb = srgb_lut.unsafe_fetch(b.to_i32)
+
+        l = 0.4122214708_f32 * lr + 0.5363325363_f32 * lg + 0.0514459929_f32 * lb
+        m = 0.2119034982_f32 * lr + 0.6806995451_f32 * lg + 0.1073969566_f32 * lb
+        s = 0.0883024619_f32 * lr + 0.2817188376_f32 * lg + 0.6299787005_f32 * lb
+
+        l_ = Math.cbrt(l)
+        m_ = Math.cbrt(m)
+        s_ = Math.cbrt(s)
+
+        ok_l = 0.2104542553_f32 * l_ + 0.7936177850_f32 * m_ - 0.0040720468_f32 * s_
+        ok_a = 1.9779984951_f32 * l_ - 2.4285922050_f32 * m_ + 0.4505937099_f32 * s_
+        ok_b = 0.0259040371_f32 * l_ + 0.7827717662_f32 * m_ - 0.8086757660_f32 * s_
+        ok_alpha = a.to_f32 * (0.5_f32 / 255.0_f32)
+        {ok_l, ok_a, ok_b, ok_alpha}
+      end
+
+      private def self.refine_palette_oklab(
+        opaque_colors : Array(BoxColor),
+        initial : Array({UInt8, UInt8, UInt8, UInt8}),
+        iterations : Int32 = 5,
+      ) : Array({UInt8, UInt8, UInt8, UInt8})
+        return initial if initial.empty? || opaque_colors.size <= initial.size
+
+        srgb_lut = Luster::ColorSpace.u8_to_f32_lut(true)
+        k = initial.size
+        centroids_rgba = initial.dup
+        centroids_lab = centroids_rgba.map { |(r, g, b, a)| rgba_to_oklab(r, g, b, a, srgb_lut) }
+
+        color_labs = opaque_colors.map { |c| rgba_to_oklab(c.r, c.g, c.b, c.a, srgb_lut) }
+        color_lin = opaque_colors.map do |c|
+          {
+            srgb_lut.unsafe_fetch(c.r.to_i32).to_f64,
+            srgb_lut.unsafe_fetch(c.g.to_i32).to_f64,
+            srgb_lut.unsafe_fetch(c.b.to_i32).to_f64,
+            c.a.to_f64,
+            c.weight.to_f64,
+          }
+        end
+
+        sum_r = Array(Float64).new(k, 0.0)
+        sum_g = Array(Float64).new(k, 0.0)
+        sum_b = Array(Float64).new(k, 0.0)
+        sum_a = Array(Float64).new(k, 0.0)
+        sum_w = Array(Float64).new(k, 0.0)
+
+        iterations.times do
+          sum_r.fill(0.0)
+          sum_g.fill(0.0)
+          sum_b.fill(0.0)
+          sum_a.fill(0.0)
+          sum_w.fill(0.0)
+
+          color_labs.each_with_index do |(cl, ca, cb, calpha), c_idx|
+            best_i = 0
+            best_d = Float32::MAX
+            j = 0
+            while j < k
+              kl, ka, kb, kalpha = centroids_lab[j]
+              dl = cl - kl
+              da = ca - ka
+              db = cb - kb
+              dal = calpha - kalpha
+              d = dl * dl + da * da + db * db + dal * dal
+              if d < best_d
+                best_d = d
+                best_i = j
+              end
+              j += 1
+            end
+
+            lr, lg, lb, ua, wt = color_lin[c_idx]
+            sum_r[best_i] += lr * wt
+            sum_g[best_i] += lg * wt
+            sum_b[best_i] += lb * wt
+            sum_a[best_i] += ua * wt
+            sum_w[best_i] += wt
+          end
+
+          k.times do |j|
+            wt = sum_w[j]
+            next if wt <= 0.0
+            r_u8 = Luster::ColorSpace.linear_to_srgb_u8((sum_r[j] / wt).to_f32)
+            g_u8 = Luster::ColorSpace.linear_to_srgb_u8((sum_g[j] / wt).to_f32)
+            b_u8 = Luster::ColorSpace.linear_to_srgb_u8((sum_b[j] / wt).to_f32)
+            a_u8 = (sum_a[j] / wt).round.clamp(0.0, 255.0).to_u8
+            centroids_rgba[j] = {r_u8, g_u8, b_u8, a_u8}
+            centroids_lab[j] = rgba_to_oklab(r_u8, g_u8, b_u8, a_u8, srgb_lut)
+          end
+        end
+
+        centroids_rgba
+      end
+
       private def self.map_nearest(
         rgba : Bytes,
         total : Int32,
@@ -254,6 +411,8 @@ module Strata
         has_transparent : Bool,
         indices : Bytes,
       ) : Nil
+        srgb_lut = Luster::ColorSpace.u8_to_f32_lut(true)
+        palette_oklab = palette.map { |(r, g, b, a)| rgba_to_oklab(r, g, b, a, srgb_lut) }
         cache = {} of UInt32 => UInt8
         start_idx = has_transparent ? 1 : 0
         i = 0
@@ -266,7 +425,7 @@ module Strata
             key = pack_rgba(r, g, b, a)
             idx = cache[key]?
             unless idx
-              idx = nearest_palette_index(r.to_i32, g.to_i32, b.to_i32, a.to_i32, palette, start_idx)
+              idx = nearest_palette_index(r, g, b, a, palette_oklab, start_idx, srgb_lut)
               cache[key] = idx
             end
             indices[i] = idx
@@ -285,14 +444,23 @@ module Strata
       ) : Nil
         total = w * h
         buf = Array(Float32).new(total * 4) { |idx| rgba[idx].to_f32 }
+        srgb_lut = Luster::ColorSpace.u8_to_f32_lut(true)
+        palette_oklab = palette.map { |(r, g, b, a)| rgba_to_oklab(r, g, b, a, srgb_lut) }
+        cache = {} of UInt32 => UInt8
         start_idx = has_transparent ? 1 : 0
 
         h.times do |y|
-          w.times do |x|
+          # Serpentine scanlines eliminate directional diagonal banding artifacts.
+          forward = y.even?
+          x = forward ? 0 : (w - 1)
+          dir = forward ? 1 : -1
+
+          w.times do
             pix_idx = y * w + x
             off = pix_idx * 4
             if rgba[off + 3] == 0_u8 && has_transparent
               indices[pix_idx] = 0_u8
+              x += dir
               next
             end
 
@@ -301,7 +469,16 @@ module Strata
             ob = buf[off + 2].clamp(0.0_f32, 255.0_f32)
             oa = buf[off + 3].clamp(0.0_f32, 255.0_f32)
 
-            chosen = nearest_palette_index(or.round.to_i32, og.round.to_i32, ob.round.to_i32, oa.round.to_i32, palette, start_idx)
+            qr = or.round.to_u8
+            qg = og.round.to_u8
+            qb = ob.round.to_u8
+            qa = oa.round.to_u8
+            key = pack_rgba(qr, qg, qb, qa)
+            chosen = cache[key]?
+            unless chosen
+              chosen = nearest_palette_index(qr, qg, qb, qa, palette_oklab, start_idx, srgb_lut)
+              cache[key] = chosen
+            end
             indices[pix_idx] = chosen
             pr, pg, pb, pa = palette[chosen]
 
@@ -310,10 +487,12 @@ module Strata
             eb = ob - pb.to_f32
             ea = oa - pa.to_f32
 
-            diffuse_error(buf, rgba, w, h, x + 1, y, er, eg, eb, ea, 7.0_f32 / 16.0_f32)
-            diffuse_error(buf, rgba, w, h, x - 1, y + 1, er, eg, eb, ea, 3.0_f32 / 16.0_f32)
+            diffuse_error(buf, rgba, w, h, x + dir, y, er, eg, eb, ea, 7.0_f32 / 16.0_f32)
+            diffuse_error(buf, rgba, w, h, x - dir, y + 1, er, eg, eb, ea, 3.0_f32 / 16.0_f32)
             diffuse_error(buf, rgba, w, h, x, y + 1, er, eg, eb, ea, 5.0_f32 / 16.0_f32)
-            diffuse_error(buf, rgba, w, h, x + 1, y + 1, er, eg, eb, ea, 1.0_f32 / 16.0_f32)
+            diffuse_error(buf, rgba, w, h, x + dir, y + 1, er, eg, eb, ea, 1.0_f32 / 16.0_f32)
+
+            x += dir
           end
         end
       end
@@ -341,24 +520,26 @@ module Strata
       end
 
       private def self.nearest_palette_index(
-        r : Int32,
-        g : Int32,
-        b : Int32,
-        a : Int32,
-        palette : Array({UInt8, UInt8, UInt8, UInt8}),
+        r : UInt8,
+        g : UInt8,
+        b : UInt8,
+        a : UInt8,
+        palette_oklab : Array({Float32, Float32, Float32, Float32}),
         start_idx : Int32,
+        srgb_lut : ::Slice(Float32),
       ) : UInt8
-        best_idx = start_idx < palette.size ? start_idx : 0
-        best_dist = Int64::MAX
+        cl, ca, cb, calpha = rgba_to_oklab(r, g, b, a, srgb_lut)
+        best_idx = start_idx < palette_oklab.size ? start_idx : 0
+        best_dist = Float32::MAX
         i = best_idx
-        while i < palette.size
-          pr, pg, pb, pa = palette[i]
-          dr = (r - pr.to_i32).to_i64
-          dg = (g - pg.to_i32).to_i64
-          db = (b - pb.to_i32).to_i64
-          da = (a - pa.to_i32).to_i64
-          dist = dr * dr + dg * dg + db * db + da * da
-          return i.to_u8 if dist == 0
+        while i < palette_oklab.size
+          kl, ka, kb, kalpha = palette_oklab[i]
+          dl = cl - kl
+          da = ca - ka
+          db = cb - kb
+          dal = calpha - kalpha
+          dist = dl * dl + da * da + db * db + dal * dal
+          return i.to_u8 if dist == 0.0_f32
           if dist < best_dist
             best_dist = dist
             best_idx = i

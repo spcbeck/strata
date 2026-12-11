@@ -7,16 +7,18 @@ module Strata
       BSSF
       BLSF
       BAF
+      CP
       Best
 
       def self.parse(str : String) : Heuristic
         case str.strip.downcase
-        when "bssf" then BSSF
-        when "blsf" then BLSF
-        when "baf"  then BAF
-        when "best" then Best
+        when "bssf"                           then BSSF
+        when "blsf"                           then BLSF
+        when "baf"                            then BAF
+        when "cp", "contact", "contact_point" then CP
+        when "best"                           then Best
         else
-          raise ValidationError.new("Unsupported MaxRects heuristic '#{str}' (expected bssf, blsf, baf, or best)")
+          raise ValidationError.new("Unsupported MaxRects heuristic '#{str}' (expected bssf, blsf, baf, cp, or best)")
         end
       end
 
@@ -25,6 +27,7 @@ module Strata
         in BSSF then "bssf"
         in BLSF then "blsf"
         in BAF  then "baf"
+        in CP   then "cp"
         in Best then "best"
         end
       end
@@ -38,7 +41,7 @@ module Strata
       end
     end
 
-    # MaxRects 2D bin packer supporting BSSF, BLSF, BAF, and optional 90-degree rotation.
+    # MaxRects 2D bin packer supporting BSSF, BLSF, BAF, ContactPoint (CP), and optional 90-degree rotation.
     class MaxRectsBin
       getter width : Int32
       getter height : Int32
@@ -47,6 +50,7 @@ module Strata
 
       def initialize(@width : Int32, @height : Int32, @heuristic : Heuristic = Heuristic::BSSF)
         @free_rects = [Rect.new(0, 0, @width, @height)]
+        @used_rects = [] of Rect
       end
 
       def insert(w : Int32, h : Int32) : Rect?
@@ -102,6 +106,7 @@ module Strata
         end
         @free_rects.truncate(0, n)
         prune_added_and_append(added)
+        @used_rects << node if @heuristic.cp?
         {node, best_rotated}
       end
 
@@ -116,9 +121,35 @@ module Strata
           {long_side, short_side}
         in Heuristic::BAF
           {free_rect.area - (rw.to_i64 * rh.to_i64), short_side}
+        in Heuristic::CP
+          {-contact_point_score(free_rect.x, free_rect.y, rw, rh), short_side}
         in Heuristic::BSSF, Heuristic::Best
           {short_side, long_side}
         end
+      end
+
+      private def contact_point_score(x : Int32, y : Int32, rw : Int32, rh : Int32) : Int64
+        score = 0_i64
+        right = x + rw
+        bottom = y + rh
+        score += rh.to_i64 if x == 0 || right == @width
+        score += rw.to_i64 if y == 0 || bottom == @height
+
+        @used_rects.each do |used|
+          if used.x == right || used.right == x
+            score += common_interval_length(used.y, used.bottom, y, bottom)
+          end
+          if used.y == bottom || used.bottom == y
+            score += common_interval_length(used.x, used.right, x, right)
+          end
+        end
+        score
+      end
+
+      @[AlwaysInline]
+      private def common_interval_length(a_start : Int32, a_end : Int32, b_start : Int32, b_end : Int32) : Int64
+        return 0_i64 if a_end <= b_start || b_end <= a_start
+        (Math.min(a_end, b_end) - Math.max(a_start, b_start)).to_i64
       end
 
       private def better_fit?(

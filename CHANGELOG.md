@@ -4,6 +4,22 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+* **Packing Density, Bleed, Quantization & PNG Compression Quality Upgrades (`MaxRectsBin`, `Packer`, `Rgba8Image`, `Transforms::Quantize`, `Strata::Codec::FastPng`, `CLI`):**
+  * Added `Heuristic::CP` (`--heuristic cp`, ContactPoint bin-packing heuristic) and upgraded `--heuristic best` (the default) to evaluate multi-sort candidate orders (`max-side`, `area`, `perimeter`) across `BSSF`/`BLSF`/`BAF` (plus `CP` on sets/pages `<= 350` sprites) with two-phase 2D binary-search page compaction (skipping full overflow pages), lifting benchmark fill ratios to **88.2%** (`small_ui`), **92.0%** (`medium_sprites`), and **91.9%** (`large_atlas`).
+  * Upgraded `Rgba8Image#bleed` to distance-weighted (`1.0` cardinal, `0.7071` diagonal) and alpha-weighted linear-light dilation for smoother mipmap/bilinear edge gradients.
+  * Upgraded `--quantize` (`Transforms::Quantize`) with perceptual **Oklab** K-means palette refinement (5 weighted iterations), Oklab nearest-color matching, and **serpentine** Floyd-Steinberg dithering to eliminate directional banding.
+  * Upgraded `--png-level best` (`FastPng`) to probe all 5 PNG filter strategies (`Adaptive`, `Paeth`, `Sub`, `Up`, `None`) before final max-effort DEFLATE encoding in both pure-Crystal and `-Dlibdeflate` builds (achieving `3,334.0 KB` on `large_atlas` with `-Dlibdeflate`).
+* **PNG Compression Presets, Auto-Palette, `-Dlibdeflate` Backend & GPU Containers (`Strata::PngCompressionLevel`, `Strata::Codec::FastPng`, `Transforms::Quantize`, `Strata::Util`, `CLI`):**
+  * Added `--png-level fast|default|best` (`PngCompressionLevel`) across `cook`, `pack`, and `tileset`.
+  * Added `--png-auto-palette` to losslessly emit 8-bit indexed PNG (`PLTE`+`tRNS`) when an output page/sprite has `<= 256` unique colors (skipped automatically on companion normal maps).
+  * Added optional `-Dlibdeflate` native DEFLATE PNG encoder backend (`Strata::Codec::FastPng`) supporting fast single-pass `Sub` filtering (`fast`), adaptive per-row filtering (`default`), and 5-filter search at level 12 (`best`), with zero C dependencies in default builds.
+  * Unlocked `ktx2` and `dds` GPU container outputs (`--format ktx2`, `--format dds`, `--ktx2-mode auto|uastc|etc1s`, `--mipmaps`) powered by `luster`, emitting pure-Crystal Zlib KTX2/DDS or BasisU UASTC/ETC1S KTX2 with compressed VRAM telemetry.
+* **Cross-Ecosystem Feature Comparison & Benchmark Suite (`benchmarks/`):** Added [benchmarks/README.md](benchmarks/README.md), [benchmarks/setup.sh](benchmarks/setup.sh), [benchmarks/run.cr](benchmarks/run.cr), and JS/Python adapters comparing `strata` across 10 ecosystem tools and benchmarking 6 tools (`strata`, `spright`, `crunch`, `fastpack`, `free-tex-packer-core`, `PyTexturePacker`).
+
+### Performance
+* **Low-Memory Fused `Rgba8Image` Atlas Pipeline (`Strata::Atlas::Rgba8Image`, `Strata::Atlas::Packer`, `Transforms::Blit`, `Transforms::Polygon`, `Transforms::Quantize`, `Strata::Util`):** Replaced `Float32` `Luster::Image` buffers (`16 B/px`) inside the atlas packing pipeline with compact 8-bit sRGB `Rgba8Image` (`4 B/px`), decoded PNG inputs directly via `CrImage::PNG`, fused per-file decode/trim/companion-crop/linear-light bleed/hashing inside worker tasks, dropped pixel retention on deduplicated `AliasSprite` entries, bounded concurrent page encoding, and blitted straight to `CrImage::NRGBA` canvases—reducing peak RSS on 1,000-sprite atlases by ~5.5x (from 353–403 MB to 65.9–73.6 MB) while keeping cold baseline pack latency sub-second (`925.8 ms` parallel).
+
 ## [0.6.2] - 2026-12-10
 
 ### Fixed

@@ -993,4 +993,327 @@ describe "Strata 2D transforms, MaxRects packer, and Godot 4 emitters" do
       end
     end
   end
+
+  it "decodes NRGBA, Gray, and Paletted PNGs via Rgba8Image with trimming, linear-light bleed, and deduplication" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "src")
+      out_dir = File.join(dir, "out")
+      FileUtils.mkdir_p(src_dir)
+
+      # 1. NRGBA PNG with 2px transparent border around a 4x4 orange square
+      nrgba_img = make_sprite_with_border(8, 8, 2, 1.0_f32, 0.5_f32, 0.0_f32)
+      Luster.write(File.join(src_dir, "a_nrgba.png"), nrgba_img)
+
+      # 2. Paletted PNG matching the exact same 4x4 orange core (with 3px transparent border)
+      pal_colors = [
+        CrImage::Color::NRGBA.new(0_u8, 0_u8, 0_u8, 0_u8).as(CrImage::Color::Color),
+        CrImage::Color::NRGBA.new(255_u8, Luster::ColorSpace.linear_to_srgb_u8(0.5_f32), 0_u8, 255_u8).as(CrImage::Color::Color),
+      ]
+      pal = CrImage::Color::Palette.new(pal_colors)
+      pal_pix = Bytes.new(10 * 10, 0_u8)
+      (3...7).each do |y|
+        (3...7).each do |x|
+          pal_pix[y * 10 + x] = 1_u8
+        end
+      end
+      paletted = CrImage::Paletted.new(pal_pix, 10, CrImage.rect(0, 0, 10, 10), pal)
+      File.open(File.join(src_dir, "b_paletted.png"), "wb") { |io| CrImage::PNG.write(io, paletted) }
+
+      # 3. Grayscale PNG (8-bit Gray) with 4x4 mid-gray pixels
+      gray = CrImage::Gray.new(CrImage.rect(0, 0, 4, 4))
+      gray.pix.fill(180_u8)
+      File.open(File.join(src_dir, "c_gray.png"), "wb") { |io| CrImage::PNG.write(io, gray) }
+
+      # 4. NRGBA PNG with non-rectangular silhouette to exercise linear-light alpha bleed
+      sil = Luster::Image.new(6, 6, Luster::ColorSpace::SRGB)
+      (2...4).each do |y|
+        (2...4).each do |x|
+          sil.set_pixel(x, y, 0.2_f32, 0.8_f32, 0.4_f32, 1.0_f32)
+        end
+      end
+      sil.set_pixel(1, 1, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+      sil.set_pixel(4, 4, 0.2_f32, 0.8_f32, 0.4_f32, 1.0_f32)
+      Luster.write(File.join(src_dir, "d_bleed.png"), sil)
+
+      res = Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(
+          output_dir: out_dir,
+          name: "mixed",
+          padding: 1,
+          extrude: 0,
+          trim: true,
+          bleed: true,
+          bleed_radius: 2,
+          deduplicate: true
+        )
+      )
+
+      res.manifest.sprites.size.should eq(4)
+      res.manifest.deduplicated_count.should eq(1)
+
+      entry_a = res.manifest.sprites.find! { |entry| entry.name == "a_nrgba" }
+      entry_b = res.manifest.sprites.find! { |entry| entry.name == "b_paletted" }
+      entry_b.alias_of.should eq("a_nrgba")
+      entry_b.region.should eq(entry_a.region)
+      entry_b.margin_left.should eq(3)
+      entry_b.margin_top.should eq(3)
+
+      entry_c = res.manifest.sprites.find! { |entry| entry.name == "c_gray" }
+      entry_d = res.manifest.sprites.find! { |entry| entry.name == "d_bleed" }
+      page_img = Luster.read(res.page_paths[0], color_space: Luster::ColorSpace::SRGB)
+      # Grayscale 180/255 sRGB decoded accurately
+      gray_px = page_img.pixel(entry_c.region.x, entry_c.region.y)
+      gray_px[0].should be_close(Luster::ColorSpace.srgb_to_linear(180.0_f32 / 255.0_f32), 0.01_f32)
+      gray_px[3].should be_close(1.0_f32, 0.01_f32)
+
+      # Top-right pixel (x=4, y=2 -> offset +2, +0 inside trimmed 3x3) of d_bleed is transparent and received bled green RGB
+      bleed_px = page_img.pixel(entry_d.region.x + 2, entry_d.region.y)
+      bleed_px[1].should be > 0.5_f32
+      bleed_px[3].should be_close(0.0_f32, 0.01_f32)
+    end
+  end
+
+  it "supports png_level presets, lossless png_auto_palette, and skips auto-palette on companion normal maps" do
+    Strata::PngCompressionLevel.parse("fast").should eq(Strata::PngCompressionLevel::Fast)
+    Strata::PngCompressionLevel.parse("default").should eq(Strata::PngCompressionLevel::Default)
+    Strata::PngCompressionLevel.parse("best").should eq(Strata::PngCompressionLevel::Best)
+    expect_raises(Strata::ValidationError, /Unsupported PNG compression level/) do
+      Strata::PngCompressionLevel.parse("ultra")
+    end
+
+    with_temp_dir do |dir|
+      # 1. Exact <= 256 color sprite + companion normal map
+      src_dir = File.join(dir, "src")
+      FileUtils.mkdir_p(src_dir)
+      sprite = make_sprite_with_border(16, 16, 2, 0.9_f32, 0.3_f32, 0.1_f32)
+      norm = Luster::Image.new(16, 16, Luster::ColorSpace::SRGB)
+      16.times do |y|
+        16.times do |x|
+          norm.set_pixel(x, y, ((x * 11) % 255) / 255.0_f32, ((y * 17) % 255) / 255.0_f32, 1.0_f32, 1.0_f32)
+        end
+      end
+      Luster.write(File.join(src_dir, "hero.png"), sprite)
+      Luster.write(File.join(src_dir, "hero_n.png"), norm)
+
+      # Pack at fast, default, and best with png_auto_palette: true
+      [
+        Strata::PngCompressionLevel::Fast,
+        Strata::PngCompressionLevel::Default,
+        Strata::PngCompressionLevel::Best,
+      ].each do |lvl|
+        out_dir = File.join(dir, "out_#{lvl.label}")
+        res = Strata::Atlas::Packer.pack_directory(
+          src_dir,
+          Strata::Atlas::PackOptions.new(
+            output_dir: out_dir,
+            name: "chars",
+            trim: true,
+            bleed: false,
+            png_level: lvl,
+            png_auto_palette: true,
+            companion_suffixes: ["_n"]
+          )
+        )
+        # Diffuse uses indexed color type 3 (<= 256 unique colors); normal map stays non-indexed
+        File.read(res.page_paths[0]).to_slice[25].should eq(3_u8)
+        File.read(res.companion_paths[0]).to_slice[25].should_not eq(3_u8)
+        roundtrip = Luster.read(res.page_paths[0], color_space: Luster::ColorSpace::SRGB)
+        roundtrip.pixel(0, 0)[0].should be_close(0.9_f32, 0.01_f32)
+      end
+
+      # 2. > 256 unique colors falls back cleanly to non-indexed PNG even when png_auto_palette is enabled
+      many_colors = Luster::Image.new(32, 32, Luster::ColorSpace::SRGB)
+      32.times do |y|
+        32.times do |x|
+          many_colors.set_pixel(x, y, (x * 8) / 255.0_f32, (y * 8) / 255.0_f32, ((x + y) * 4) / 255.0_f32, 1.0_f32)
+        end
+      end
+      many_in = File.join(dir, "many.png")
+      many_out = File.join(dir, "many_cooked.png")
+      Luster.write(many_in, many_colors)
+      Strata::Cooker.cook_file(
+        many_in,
+        many_out,
+        Strata::CookOptions.new(png_level: Strata::PngCompressionLevel::Best, png_auto_palette: true)
+      )
+      File.read(many_out).to_slice[25].should_not eq(3_u8)
+      Luster.read(many_out, color_space: Luster::ColorSpace::SRGB).width.should eq(32)
+    end
+  end
+
+  it "encodes KTX2 (Zlib + optional BasisU) and DDS GPU containers with optional mipmaps" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "src")
+      FileUtils.mkdir_p(src_dir)
+      Luster.write(File.join(src_dir, "a.png"), make_sprite_with_border(16, 16, 0, 0.8_f32, 0.2_f32, 0.1_f32))
+      Luster.write(File.join(src_dir, "b.png"), make_sprite_with_border(16, 16, 0, 0.1_f32, 0.8_f32, 0.3_f32))
+
+      # Pure-Crystal KTX2 (Zlib supercompression + mipmaps) via CLI
+      ktx_out = File.join(dir, "ktx_out")
+      stdout_io = IO::Memory.new
+      stderr_io = IO::Memory.new
+      code = Strata::CLI.run([
+        "pack", src_dir, "-o", ktx_out, "--name", "ui", "--format", "ktx2", "--mipmaps", "--pot", "--padding", "0", "--extrude", "0", "--no-bleed",
+      ], stdout: stdout_io, stderr: stderr_io)
+      stderr_io.to_s.should eq("")
+      code.should eq(0)
+
+      ktx_path = File.join(ktx_out, "ui_0.ktx2")
+      File.file?(ktx_path).should be_true
+      ktx_info = Luster.inspect_file(ktx_path)
+      ktx_info.format.should eq(Luster::Format::KTX2)
+      ktx_info.supercompression.should eq("zlib")
+      ktx_info.mip_levels.should be > 1
+
+      # Pure-Crystal DDS (+ mipmaps) via Packer
+      dds_out = File.join(dir, "dds_out")
+      dds_res = Strata::Atlas::Packer.pack_directory(
+        src_dir,
+        Strata::Atlas::PackOptions.new(
+          output_dir: dds_out,
+          name: "ui_dds",
+          format: Luster::Format::DDS,
+          generate_mipmaps: true,
+          pot: true,
+          padding: 0,
+          extrude: 0,
+          bleed: false
+        )
+      )
+      dds_info = Luster.inspect_file(dds_res.page_paths[0])
+      dds_info.format.should eq(Luster::Format::DDS)
+      dds_info.mip_levels.should be > 1
+
+      # BasisU KTX2 (UASTC) when external encoder is installed on PATH
+      if Luster::Codec::BasisU.available?
+        basisu_out = File.join(dir, "basisu_out")
+        basisu_res = Strata::Atlas::Packer.pack_directory(
+          src_dir,
+          Strata::Atlas::PackOptions.new(
+            output_dir: basisu_out,
+            name: "ui_uastc",
+            format: Luster::Format::KTX2,
+            ktx2_mode: Luster::Ktx2Mode::Uastc,
+            generate_mipmaps: true,
+            pot: true,
+            padding: 0,
+            extrude: 0,
+            bleed: false
+          )
+        )
+        basisu_info = Luster.inspect_file(basisu_res.page_paths[0])
+        basisu_info.format.should eq(Luster::Format::KTX2)
+        basisu_info.mip_levels.should be > 1
+        basisu_res.vram_bytes.should be < dds_res.vram_bytes
+      end
+    end
+  end
+
+  it "packs mixed sprites tightly with ContactPoint heuristic and 2D binary-search compaction" do
+    Strata::Atlas::Heuristic.parse("cp").should eq(Strata::Atlas::Heuristic::CP)
+    Strata::Atlas::Heuristic::CP.label.should eq("cp")
+
+    with_temp_dir do |dir|
+      inputs = (0...64).map do |idx|
+        w = 12 + (idx * 13) % 37
+        h = 12 + (idx * 17) % 33
+        {"s_#{idx.to_s.rjust(2, '0')}", make_sprite_with_border(w, h, 0, (idx % 5) * 0.2_f32, 0.4_f32, 0.7_f32)}
+      end
+
+      cp_res = Strata::Atlas::Packer.pack(
+        inputs,
+        Strata::Atlas::PackOptions.new(
+          output_dir: File.join(dir, "cp"),
+          max_width: 512,
+          max_height: 512,
+          padding: 1,
+          extrude: 0,
+          trim: false,
+          bleed: false,
+          heuristic: Strata::Atlas::Heuristic::CP,
+          deduplicate: false
+        )
+      )
+      best_res = Strata::Atlas::Packer.pack(
+        inputs,
+        Strata::Atlas::PackOptions.new(
+          output_dir: File.join(dir, "best"),
+          max_width: 512,
+          max_height: 512,
+          padding: 1,
+          extrude: 0,
+          trim: false,
+          bleed: false,
+          heuristic: Strata::Atlas::Heuristic::Best,
+          deduplicate: false
+        )
+      )
+
+      [cp_res, best_res].each do |res|
+        res.manifest.pages.size.should eq(1)
+        res.manifest.sprites.size.should eq(64)
+        res.manifest.fill_ratio.should be >= 0.85
+        rects = res.manifest.sprites.map(&.region)
+        rects.each_with_index do |rect_a, i|
+          ((i + 1)...rects.size).each do |j|
+            rect_a.intersects?(rects[j]).should be_false
+          end
+        end
+      end
+    end
+  end
+
+  it "weights Rgba8Image alpha bleed by neighbor alpha and inverse Euclidean distance" do
+    # 3x3 image: center (1,1) is transparent; cardinal (0,1) is opaque red; diagonal (2,0) is faint blue (alpha=26)
+    pix = Bytes.new(3 * 3 * 4, 0_u8)
+    c_off = (1 * 3 + 0) * 4
+    pix[c_off] = 255_u8
+    pix[c_off + 3] = 255_u8
+    d_off = (0 * 3 + 2) * 4
+    pix[d_off + 2] = 255_u8
+    pix[d_off + 3] = 26_u8
+
+    bled = Strata::Atlas::Rgba8Image.new(3, 3, pix).bleed(radius: 1)
+    mid = (1 * 3 + 1) * 4
+    # Opaque cardinal red dominates strongly over faint diagonal blue
+    bled.pixels[mid].should be > 220_u8
+    bled.pixels[mid + 2].should be < 100_u8
+    bled.pixels[mid + 3].should eq(0_u8)
+  end
+
+  it "quantizes gradients with Oklab K-means refinement, serpentine dithering, and multi-strategy PNG best mode" do
+    with_temp_dir do |dir|
+      grad = Luster::Image.new(48, 48, Luster::ColorSpace::SRGB)
+      48.times do |y|
+        48.times do |x|
+          grad.set_pixel(
+            x,
+            y,
+            x / 47.0_f32,
+            y / 47.0_f32,
+            ((x + y) / 94.0_f32),
+            1.0_f32
+          )
+        end
+      end
+
+      grad_in = File.join(dir, "grad.png")
+      grad_q16 = File.join(dir, "grad_q16.png")
+      grad_best = File.join(dir, "grad_best.png")
+      Luster.write(grad_in, grad)
+
+      Strata::Cooker.cook_file(grad_in, grad_q16, Strata::CookOptions.new(quantize_colors: 16, dither: true))
+      Strata::Cooker.cook_file(grad_in, grad_best, Strata::CookOptions.new(png_level: Strata::PngCompressionLevel::Best))
+
+      File.read(grad_q16).to_slice[25].should eq(3_u8)
+      q_read = Luster.read(grad_q16, color_space: Luster::ColorSpace::SRGB)
+      q_read.width.should eq(48)
+      q_read.pixel(47, 0)[0].should be > 0.7_f32
+
+      best_read = Luster.read(grad_best, color_space: Luster::ColorSpace::SRGB)
+      best_read.width.should eq(48)
+      best_read.pixel(47, 47)[0].should be_close(1.0_f32, 0.01_f32)
+    end
+  end
 end

@@ -37,6 +37,10 @@ module Strata
       property quantize_colors : Int32?
       property? dither : Bool
       property? lossless : Bool
+      property png_level : PngCompressionLevel
+      property? png_auto_palette : Bool
+      property ktx2_mode : Luster::Ktx2Mode?
+      property? generate_mipmaps : Bool
 
       def initialize(
         @output_dir : String = ".",
@@ -64,7 +68,21 @@ module Strata
         @quantize_colors : Int32? = nil,
         @dither : Bool = true,
         @lossless : Bool = false,
+        png_level : PngCompressionLevel | String = PngCompressionLevel::Default,
+        @png_auto_palette : Bool = false,
+        ktx2_mode : (Luster::Ktx2Mode | String)? = nil,
+        @generate_mipmaps : Bool = false,
       )
+        @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
+        @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
+      end
+
+      def png_level=(value : String) : PngCompressionLevel
+        @png_level = PngCompressionLevel.parse(value)
+      end
+
+      def ktx2_mode=(value : String?) : Luster::Ktx2Mode?
+        @ktx2_mode = value ? Luster::Ktx2Mode.parse(value) : nil
       end
     end
 
@@ -419,7 +437,11 @@ module Strata
           options.quality,
           quantize_colors: options.quantize_colors,
           dither: options.dither?,
-          lossless: options.lossless?
+          lossless: options.lossless?,
+          png_level: options.png_level,
+          png_auto_palette: options.png_auto_palette?,
+          ktx2_mode: options.ktx2_mode,
+          generate_mipmaps: options.generate_mipmaps?
         )
         emitted_abs = [image_path]
 

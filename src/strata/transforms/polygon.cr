@@ -31,8 +31,6 @@ module Strata
         w = image.width
         h = image.height
         pix = image.pixels
-        box_area = w.to_f64 * h.to_f64
-
         points = [] of {Int32, Int32}
         y = 0
         while y < h
@@ -58,6 +56,63 @@ module Strata
           y += 1
         end
 
+        build_hull_from_points(points, w, h, max_vertices)
+      end
+
+      def self.compute_hull_rgba8(
+        pixels : Bytes,
+        w : Int32,
+        h : Int32,
+        alpha_threshold : Float32 = 0.0_f32,
+        max_vertices : Int32 = 8,
+      ) : Hull
+        raise ValidationError.new("polygon max_vertices must be >= 3 (got #{max_vertices})") if max_vertices < 3
+
+        min_a : UInt8? = nil
+        256.times do |a|
+          if (a.to_f32 / 255.0_f32) > alpha_threshold
+            min_a = a.to_u8
+            break
+          end
+        end
+
+        points = [] of {Int32, Int32}
+        if thresh_a = min_a
+          y = 0
+          while y < h
+            row_left = w
+            row_right = -1
+            off = y * w * 4 + 3
+            x = 0
+            while x < w
+              if pixels[off] >= thresh_a
+                row_left = x if x < row_left
+                row_right = x if x > row_right
+              end
+              off += 4
+              x += 1
+            end
+
+            if row_right >= row_left
+              points << {row_left, y}
+              points << {row_left, y + 1}
+              points << {row_right + 1, y}
+              points << {row_right + 1, y + 1}
+            end
+            y += 1
+          end
+        end
+
+        build_hull_from_points(points, w, h, max_vertices)
+      end
+
+      private def self.build_hull_from_points(
+        points : Array({Int32, Int32}),
+        w : Int32,
+        h : Int32,
+        max_vertices : Int32,
+      ) : Hull
+        box_area = w.to_f64 * h.to_f64
         if points.empty?
           rect_verts = [{0.0, 0.0}, {w.to_f64, 0.0}, {w.to_f64, h.to_f64}, {0.0, h.to_f64}]
           return Hull.new(vertices: rect_verts, area: box_area, saved_overdraw_ratio: 0.0)

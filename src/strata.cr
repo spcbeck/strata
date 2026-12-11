@@ -6,6 +6,7 @@ require "./strata/parallel"
 require "./strata/geometry"
 require "./strata/cache"
 require "./strata/codec/aseprite"
+require "./strata/codec/fast_png"
 require "./strata/transforms/trim"
 require "./strata/transforms/resize"
 require "./strata/transforms/lookdev"
@@ -34,13 +35,15 @@ module Strata
     Luster::Format::WebP,
     Luster::Format::JPEG,
     Luster::Format::TGA,
+    Luster::Format::KTX2,
+    Luster::Format::DDS,
   }
 
-  @@mkdir_mutex = Mutex.new
+  @@mkdir_mutex = Sync::Mutex.new
 
   def self.validate_output_format!(format : Luster::Format) : Luster::Format
     unless SUPPORTED_OUTPUT_FORMATS.includes?(format)
-      raise ValidationError.new("Unsupported 2D output format '#{format.label}' (expected png, webp, jpg, or tga)")
+      raise ValidationError.new("Unsupported 2D output format '#{format.label}' (expected png, webp, jpg, tga, ktx2, or dds)")
     end
     format
   end
