@@ -142,17 +142,19 @@ puts "Fill ratio: #{pack_result.manifest.fill_ratio}, deduplicated: #{pack_resul
 - `pages[]`: `{index, path, width, height, sprite_count, used_pixels, fill_ratio, vram_bytes, file_size, companions, mask_image}`.
 - `sprites[]`: `{name, page, region: {x, y, w, h}, orig_w, orig_h, margin_left, margin_top, margin_w, margin_h, trimmed, rotated, alias_of, pivot_x, pivot_y, user_data, polygon, opaque_bounds, foot_y, foot_frac}` (optional fields are omitted unless emitted).
 
-## Performance & Benchmarks
+## Benchmarks & Ecosystem Comparison
 
-`strata pack` decodes PNGs directly into compact 8-bit sRGB `Rgba8Image` buffers (`4 bytes/pixel`), fuses per-file decode/trim/weighted-bleed/hashing across worker threads, optimizes layout with multi-sort ContactPoint (`cp`) + two-phase 2D binary-search compaction (under default `--heuristic best`), refines `--quantize` palettes with perceptual Oklab K-means + serpentine Floyd-Steinberg dithering, searches 5 PNG filter strategies under `--png-level best`, deduplicates aliases without retaining duplicate pixel buffers, and blits straight into `CrImage::NRGBA` page canvases.
+Measured on macOS (`Darwin 25.6.0 arm64`, Apple M5 10 cores, median of 5 timed runs after 1 warmup) against `free-tex-packer` v0.5.0 (JS/Node), `PyTexturePacker` v1.2.1 (Python), `crunch` (C++), `spright` v4.0.0 (C++), and `fastpack` v0.29.8 (Rust):
 
-On an **Apple M5 (10 cores, Darwin arm64)** packing **1,000 sprites** (`850` unique, `10.56 MP` raw -> `2` pages at `2048x2048` max, `91.9%` fill ratio, median of 5 runs):
-- **Cold baseline** (`--trim --no-bleed`): **925.8 ms** / **71.3 MB** peak RSS (`455.2 ms` with `--png-level fast`; **229.1 ms** fast / **437.7 ms** default / **3,334.0 KB** best with `-Dlibdeflate`)
-- **Game-ready** (`--pot --extrude 1 --bleed`): **807.5 ms** / **73.6 MB** peak RSS (`75.6%` fill)
-- **GPU container** (`--format ktx2 --ktx2-mode uastc`): **2,237.5 KB** disk / **4.94 MB** VRAM (vs `19.74 MB` RGBA8)
-- **Warm cache** (`--cache`): **34.6 ms** / **8.0 MB** peak RSS
+| Workload | `strata` (10T) | Closest Competitor Baseline(s) | Result |
+| :--- | ---: | :--- | :--- |
+| **Small UI Baseline** (64 sprites / 58 unique, trim on) | **86.0 ms** (`12.2 MB` RSS, `88.2%` fill) | `crunch`: 118.2 ms (`42.5%` POT) · `PyTexturePacker`: 131.2 ms · `spright`: 227.2 ms · `free-tex-packer`: 286.9 ms · `fastpack`: 577.3 ms | Fastest overall; **1.37×** faster than `crunch`, **3.34×** faster than `free-tex-packer` |
+| **Large Atlas Baseline** (1,000 sprites / 850 unique, 2 pages) | **925.8 ms** (`71.3 MB` RSS, **`91.9%` fill**) | `free-tex-packer`: 888.5 ms (`350.7 MB`, `77.6%`) · `PyTexturePacker`: 1,169.3 ms · `crunch`: 1,840.2 ms · `spright`: 3,047.9 ms · `fastpack`: 12,731.6 ms | **#1 packing density** (`91.9%`); **4.9× lower RSS** than JS; **3.3× faster** than `spright` |
+| **Game-Ready Pack** (1,000 sprites, POT + extrude 1 + bleed) | **807.5 ms** (`73.6 MB` RSS, `75.6%` fill) | `free-tex-packer` *(no alpha-bleed)*: 1,058.9 ms (`390.5 MB`, `56.7%`) · `spright`: 2,860.7 ms · `fastpack`: 8,530.1 ms | **1.31× faster** than `free-tex-packer` while adding linear alpha-bleed; **3.54× faster** than `spright` |
+| **Warm Cache No-Op** (1,000 sprites, `--cache`) | **34.6 ms** (`8.0 MB` RSS, SHA-256) | `crunch (.hash)`: 18.9 ms (mtime/size) · `spright (update)`: 445.0 ms (`72.8 MB`) | **27×** faster than cold build; **12.9× faster** than `spright` |
+| **Fast PNG / GPU Container** (1,000 sprites, 2 pages) | **455.2 ms** (`--png-level fast`) · **229.1 ms** (`-Dlibdeflate`) | `--format ktx2 --ktx2-mode uastc`: `2,237.5 KB` disk / **`4.94 MB` VRAM** (vs `19.74 MB` RGBA8) | **4× VRAM reduction** via BasisU UASTC |
 
-See [benchmarks/README.md](benchmarks/README.md) for the 10-tool cross-ecosystem feature comparison (`TexturePacker`, `spright`, `crunch`, `FastPack`, `free-tex-packer`, `assetpack`, `PyTexturePacker`, `libGDX TexturePacker`, `Packrat`) and reproducible benchmark harness.
+See [`benchmarks/README.md`](benchmarks/README.md) for the full 10-tool cross-ecosystem feature comparison (`TexturePacker`, `spright`, `crunch`, `FastPack`, `free-tex-packer`, `assetpack`, `PyTexturePacker`, `libGDX TexturePacker`, `Packrat`), Scenarios A–D, fairness disclosures, and reproducible benchmark harness.
 
 ## Geode Integration
 
