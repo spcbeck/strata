@@ -3,6 +3,7 @@ require "luster"
 require "../geometry"
 require "../util"
 require "../codec/aseprite"
+require "../codec/cube_lut"
 require "../parallel"
 require "../transforms/resize"
 require "../transforms/blit"
@@ -41,6 +42,9 @@ module Strata
       property? png_auto_palette : Bool
       property ktx2_mode : Luster::Ktx2Mode?
       property? generate_mipmaps : Bool
+      property lut_path : String?
+      property lut_strength : Float64
+      property lut_space : Codec::CubeLut::ColorSpace
 
       def initialize(
         @output_dir : String = ".",
@@ -72,9 +76,17 @@ module Strata
         @png_auto_palette : Bool = false,
         ktx2_mode : (Luster::Ktx2Mode | String)? = nil,
         @generate_mipmaps : Bool = false,
+        @lut_path : String? = nil,
+        @lut_strength : Float64 = 1.0,
+        lut_space : Codec::CubeLut::ColorSpace | String = Codec::CubeLut::ColorSpace::SRGB,
       )
         @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
         @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
+        @lut_space = lut_space.is_a?(Codec::CubeLut::ColorSpace) ? lut_space : Codec::CubeLut::ColorSpace.parse(lut_space)
+      end
+
+      def lut_space=(value : String) : Codec::CubeLut::ColorSpace
+        @lut_space = Codec::CubeLut::ColorSpace.parse(value)
       end
 
       def png_level=(value : String) : PngCompressionLevel
@@ -401,8 +413,15 @@ module Strata
           end
         end
 
+        lut_data : Codec::CubeLut::Data? = nil
+        if lp = options.lut_path
+          Codec::CubeLut.validate_strength!(options.lut_strength)
+          lut_data = Codec::CubeLut.load_file(lp)
+        end
+
         prepared = Parallel.map(tiles, jobs: options.jobs) do |(name, col, row, img)|
-          bled = options.bleed? ? Luster::Transforms::Bleed.call(img, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : img.clone
+          graded = lut_data ? Codec::CubeLut.apply_image(img, lut_data, strength: options.lut_strength, space: options.lut_space) : img
+          bled = options.bleed? ? Luster::Transforms::Bleed.call(graded, radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : graded.clone
           {name, col, row, bled}
         end
 

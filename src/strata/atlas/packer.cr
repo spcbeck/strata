@@ -5,6 +5,7 @@ require "../geometry"
 require "../cache"
 require "../util"
 require "../codec/aseprite"
+require "../codec/cube_lut"
 require "../parallel"
 require "../transforms/trim"
 require "../transforms/resize"
@@ -72,6 +73,9 @@ module Strata
       property normal_bevel_width : Float64
       property normal_luma_weight : Float32
       property normal_filter : Luster::Transforms::Normal::HeightFilter
+      property lut_path : String?
+      property lut_strength : Float64
+      property lut_space : Codec::CubeLut::ColorSpace
 
       def initialize(
         @output_dir : String = ".",
@@ -127,6 +131,9 @@ module Strata
         @normal_bevel_width : Float64 = 4.0,
         @normal_luma_weight : Float32 = 0.25_f32,
         normal_filter : Luster::Transforms::Normal::HeightFilter | String = Luster::Transforms::Normal::HeightFilter::Sobel,
+        @lut_path : String? = nil,
+        @lut_strength : Float64 = 1.0,
+        lut_space : Codec::CubeLut::ColorSpace | String = Codec::CubeLut::ColorSpace::SRGB,
       )
         @heuristic = heuristic.is_a?(Heuristic) ? heuristic : Heuristic.parse(heuristic)
         @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
@@ -135,6 +142,11 @@ module Strata
                          when Luster::Transforms::Normal::HeightFilter then normal_filter
                          else                                               parse_normal_filter(normal_filter)
                          end
+        @lut_space = lut_space.is_a?(Codec::CubeLut::ColorSpace) ? lut_space : Codec::CubeLut::ColorSpace.parse(lut_space)
+      end
+
+      def lut_space=(value : String) : Codec::CubeLut::ColorSpace
+        @lut_space = Codec::CubeLut::ColorSpace.parse(value)
       end
 
       def normal_filter=(value : String) : Luster::Transforms::Normal::HeightFilter
@@ -251,6 +263,8 @@ module Strata
           @normal_bevel_width,
           @normal_luma_weight,
           @normal_filter.label,
+          @lut_strength,
+          @lut_space.label,
         ].join("|")
       end
     end
@@ -500,6 +514,7 @@ module Strata
         present_comp_suffixes << auto_norm_suf if auto_norm_suf
         ordered_suffixes = compute_ordered_suffixes(present_comp_suffixes, options.companion_suffixes)
         namespace_ase_tags = base_files.size > 1
+        lut_data = options.lut_path.try { |lut_path| Codec::CubeLut.load_file(lut_path) }
 
         # Validate duplicate names up front for non-Aseprite inputs; Aseprite multi-frame names
         # are checked cleanly when assembling prepared sprites below.
@@ -546,7 +561,7 @@ module Strata
               if file_anims.empty?
                 non_ase_entries << SpriteEntry.new(name: f_name, page: 0, region: Rect.new(0, 0, raw_img.width, raw_img.height), orig_w: raw_img.width, orig_h: raw_img.height)
               end
-              prepared_list << prepare_rgba8(f_name, raw_img, nil, options)
+              prepared_list << prepare_rgba8(f_name, raw_img, nil, options, lut_data: lut_data)
             end
           else
             raw_img = Rgba8Image.decode_file(path)
@@ -561,7 +576,7 @@ module Strata
               end
             end
             non_ase_entries << SpriteEntry.new(name: stem, page: 0, region: Rect.new(0, 0, raw_img.width, raw_img.height), orig_w: raw_img.width, orig_h: raw_img.height)
-            prepared_list << prepare_rgba8(stem, raw_img, raw_comps, options)
+            prepared_list << prepare_rgba8(stem, raw_img, raw_comps, options, lut_data: lut_data)
           end
 
           {prepared_list, file_anims, file_anim_cfgs, file_pivots, file_user_data, non_ase_entries, is_ase}
@@ -811,6 +826,7 @@ module Strata
           present_suffixes << auto_norm_suf
         end
         ordered_suffixes = compute_ordered_suffixes(present_suffixes, options.companion_suffixes) unless present_suffixes.empty?
+        lut_data = options.lut_path.try { |lut_path| Codec::CubeLut.load_file(lut_path) }
 
         prepared = Parallel.map(inputs, jobs: options.jobs) do |(name, img)|
           raw_comps : Hash(String, Rgba8Image)? = nil
@@ -823,7 +839,7 @@ module Strata
               raw_comps = cmap
             end
           end
-          prepare_rgba8(name, Rgba8Image.from_luster(img), raw_comps, options)
+          prepare_rgba8(name, Rgba8Image.from_luster(img), raw_comps, options, lut_data: lut_data)
         end
 
         pack_prepared(prepared, options, ordered_suffixes, explicit_animations: explicit_animations)
@@ -839,6 +855,10 @@ module Strata
           raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, CanvasTexture, or Polygon2D resources")
         end
         options.bevel_normal_options.validate! if options.auto_normal?
+        if lp = options.lut_path
+          Codec::CubeLut.validate_strength!(options.lut_strength)
+          raise ValidationError.new("LUT .cube file not found: '#{lp}'") unless File.file?(lp)
+        end
       end
 
       private def self.resolve_auto_normal_suffix(options : PackOptions) : String?
@@ -873,6 +893,7 @@ module Strata
         img : Rgba8Image,
         raw_companions : Hash(String, Rgba8Image)?,
         options : PackOptions,
+        lut_data : Codec::CubeLut::Data? = nil,
       ) : PreparedSprite
         if sprite_comps = raw_companions
           sprite_comps.each do |suf, comp_img|
@@ -917,7 +938,11 @@ module Strata
           end
         end
 
-        final_img = options.bleed? ? trimmed_img.bleed(radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : trimmed_img
+        final_img = trimmed_img
+        if ld = lut_data
+          final_img = Codec::CubeLut.apply_rgba8(final_img, ld, strength: options.lut_strength, space: options.lut_space)
+        end
+        final_img = options.bleed? ? final_img.bleed(radius: options.bleed_radius, alpha_threshold: options.alpha_threshold) : final_img
         hull = if options.emit_godot_polygon_mesh?
                  Transforms::Polygon.compute_hull_rgba8(
                    final_img.pixels,
@@ -2040,6 +2065,10 @@ module Strata
         digest = Digest::SHA256.new
         digest.update("strata-pack-v1:#{Strata::VERSION}\n")
         digest.update("#{options.options_signature}\n")
+        if lp = options.lut_path
+          abs_lut = File.expand_path(lp)
+          digest.update("lut:#{abs_lut}:#{BuildCache.file_sha256(abs_lut)}\n")
+        end
         digest.update("#{extra_sig}\n")
         input_files.sort.each do |path|
           abs = File.expand_path(path)

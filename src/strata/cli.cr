@@ -136,6 +136,9 @@ module Strata
         opts.on("--corner-radius PX", "Anti-aliased rounded-corner radius in pixels") { |v| opts_cfg.corner_radius = v.to_f64 }
         opts.on("--overlay PATH", "Alpha-over composite a frame, border, or badge PNG onto each sprite") { |v| opts_cfg.overlay_path = v }
         opts.on("--overlay-fit MODE", "Overlay fit mode: stretch, center, or cover (default: stretch)") { |v| opts_cfg.overlay_fit = Transforms::LookDev::OverlayFit.parse(v) }
+        opts.on("--lut PATH", "Apply Adobe .cube 3D LUT color grade") { |v| opts_cfg.lut_path = v }
+        opts.on("--lut-strength VAL", "LUT blend strength [0..1] (default: 1.0)") { |v| opts_cfg.lut_strength = v.to_f64 }
+        opts.on("--lut-space MODE", "LUT color space: srgb or linear (default: srgb)") { |v| opts_cfg.lut_space = v }
         opts.on("--outline-width PX", "Bake outer silhouette stroke of N pixels") { |v| opts_cfg.outline_width = v.to_i32 }
         opts.on("--outline-color HEX", "Outline hex color #RRGGBB or #RRGGBBAA (default: #000000ff)") { |v| opts_cfg.outline_color = v }
         opts.on("--no-outline-expand", "Keep canvas dimensions fixed when adding outline") { opts_cfg.outline_expand = false }
@@ -285,6 +288,9 @@ module Strata
         opts.on("--caster-alpha-threshold N", "UInt8 alpha threshold [0..255] for caster mask (default: 200)") { |v| opts_cfg.caster_alpha_threshold = parse_u8_flag("--caster-alpha-threshold", v) }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
         opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
+        opts.on("--lut PATH", "Apply Adobe .cube 3D LUT color grade to diffuse pages") { |v| opts_cfg.lut_path = v }
+        opts.on("--lut-strength VAL", "LUT blend strength [0..1] (default: 1.0)") { |v| opts_cfg.lut_strength = v.to_f64 }
+        opts.on("--lut-space MODE", "LUT color space: srgb or linear (default: srgb)") { |v| opts_cfg.lut_space = v }
         opts.on("--companion-suffix SUFFIX", "Companion map suffix to co-pack (e.g. _n, _s; repeatable)") { |v| companion_suffixes << v }
         opts.on("--auto-normal", "Synthesize 2D bevel/height-to-normal companions for sprites missing one") { opts_cfg.auto_normal = true }
         opts.on("--normal-strength VAL", "Normal map gradient strength >= 0 (default: 2.0)") { |v| opts_cfg.normal_strength = v.to_f32 }
@@ -488,6 +494,9 @@ module Strata
         opts.on("--mipmaps", "Generate mipmap chain for KTX2/DDS GPU containers") { opts_cfg.generate_mipmaps = true }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
         opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
+        opts.on("--lut PATH", "Apply Adobe .cube 3D LUT color grade to tiles") { |v| opts_cfg.lut_path = v }
+        opts.on("--lut-strength VAL", "LUT blend strength [0..1] (default: 1.0)") { |v| opts_cfg.lut_strength = v.to_f64 }
+        opts.on("--lut-space MODE", "LUT color space: srgb or linear (default: srgb)") { |v| opts_cfg.lut_space = v }
         opts.on("--res-root PATH", "Godot 4 res:// root for .tres emission") { |v| opts_cfg.res_root = v }
         opts.on("--godot-tileset", "Emit or merge Godot 4 TileSet .tres (<name>.tres)") { opts_cfg.emit_godot_tileset = true }
         opts.on("--godot-atlas-source", "Emit or merge Godot 4 TileSetAtlasSource .tres (<name>_source.tres)") { opts_cfg.emit_godot_atlas_source = true }

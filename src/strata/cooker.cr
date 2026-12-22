@@ -5,6 +5,7 @@ require "./geometry"
 require "./cache"
 require "./util"
 require "./codec/aseprite"
+require "./codec/cube_lut"
 require "./parallel"
 require "./transforms/trim"
 require "./transforms/resize"
@@ -60,6 +61,9 @@ module Strata
     property normal_bevel_width : Float64
     property normal_luma_weight : Float32
     property normal_filter : Luster::Transforms::Normal::HeightFilter
+    property lut_path : String?
+    property lut_strength : Float64
+    property lut_space : Codec::CubeLut::ColorSpace
 
     def initialize(
       @format : Luster::Format = Luster::Format::PNG,
@@ -109,6 +113,9 @@ module Strata
       @normal_bevel_width : Float64 = 4.0,
       @normal_luma_weight : Float32 = 0.25_f32,
       normal_filter : Luster::Transforms::Normal::HeightFilter | String = Luster::Transforms::Normal::HeightFilter::Sobel,
+      @lut_path : String? = nil,
+      @lut_strength : Float64 = 1.0,
+      lut_space : Codec::CubeLut::ColorSpace | String = Codec::CubeLut::ColorSpace::SRGB,
     )
       @filter = filter.is_a?(Transforms::Resize::Filter) ? filter : Transforms::Resize::Filter.parse(filter)
       @pot_mode = pot_mode.is_a?(Transforms::Resize::PotMode) ? pot_mode : Transforms::Resize::PotMode.parse(pot_mode)
@@ -120,6 +127,11 @@ module Strata
                        when Luster::Transforms::Normal::HeightFilter then normal_filter
                        else                                               parse_normal_filter(normal_filter)
                        end
+      @lut_space = lut_space.is_a?(Codec::CubeLut::ColorSpace) ? lut_space : Codec::CubeLut::ColorSpace.parse(lut_space)
+    end
+
+    def lut_space=(value : String) : Codec::CubeLut::ColorSpace
+      @lut_space = Codec::CubeLut::ColorSpace.parse(value)
     end
 
     def normal_filter=(value : String) : Luster::Transforms::Normal::HeightFilter
@@ -217,6 +229,8 @@ module Strata
         @normal_bevel_width,
         @normal_luma_weight,
         @normal_filter.label,
+        @lut_strength,
+        @lut_space.label,
       ].join("|")
     end
   end
@@ -254,8 +268,9 @@ module Strata
       image : Luster::Image,
       options : CookOptions,
       overlay_image : Luster::Image? = nil,
+      lut_data : Codec::CubeLut::Data? = nil,
     ) : Luster::Image
-      cooked, normal_img = cook_image_with_normal(image, options, overlay_image: overlay_image)
+      cooked, normal_img = cook_image_with_normal(image, options, overlay_image: overlay_image, lut_data: lut_data)
       options.normal_only? ? (normal_img || cooked) : cooked
     end
 
@@ -263,6 +278,7 @@ module Strata
       image : Luster::Image,
       options : CookOptions,
       overlay_image : Luster::Image? = nil,
+      lut_data : Codec::CubeLut::Data? = nil,
     ) : {Luster::Image, Luster::Image?}
       raise ValidationError.new("margin must be >= 0 (got #{options.margin})") if options.margin < 0
       if options.emit_normal? && options.normal_only?
@@ -322,6 +338,16 @@ module Strata
       if ov = resolved_overlay
         cur = Transforms::LookDev.overlay(cur, ov, fit: options.overlay_fit, filter: options.filter)
         alpha_changed = true
+      end
+
+      resolved_lut = if ld = lut_data
+                       ld
+                     elsif lp = options.lut_path
+                       Codec::CubeLut.load_file(lp)
+                     end
+      if ld = resolved_lut
+        Codec::CubeLut.validate_strength!(options.lut_strength)
+        cur = Codec::CubeLut.apply_image(cur, ld, strength: options.lut_strength, space: options.lut_space)
       end
 
       if options.outline_width > 0
@@ -480,6 +506,8 @@ module Strata
       include_hidden : Bool = false,
       preloaded_overlay : Luster::Image? = nil,
       overlay_hash : String? = nil,
+      preloaded_lut : Codec::CubeLut::Data? = nil,
+      lut_hash : String? = nil,
     ) : CookResult
       Strata.validate_output_format!(options.format)
       if options.emit_normal? && options.normal_only?
@@ -489,13 +517,21 @@ module Strata
       if preloaded_overlay.nil? && (ov_path = options.overlay_path)
         raise ValidationError.new("Overlay image not found: #{ov_path}") unless File.file?(ov_path)
       end
+      if options.lut_path
+        Codec::CubeLut.validate_strength!(options.lut_strength)
+        if preloaded_lut.nil? && (lp = options.lut_path)
+          raise ValidationError.new("LUT .cube file not found: '#{lp}'") unless File.file?(lp)
+        end
+      end
 
       cache_dir = options.cache_dir
       ov_hash = ""
+      resolved_lut_hash = ""
       if cache_dir
         ov_hash = overlay_hash || ((ov_path = options.overlay_path) ? BuildCache.file_sha256(ov_path) : "")
+        resolved_lut_hash = lut_hash || ((lp = options.lut_path) ? BuildCache.file_sha256(lp) : "")
         input_hash = BuildCache.file_sha256(input_path)
-        sig = compute_cook_signature(input_hash, ov_hash, options, frame, only_layers, exclude_layers, include_hidden)
+        sig = compute_cook_signature(input_hash, ov_hash, resolved_lut_hash, options, frame, only_layers, exclude_layers, include_hidden)
         if entry = BuildCache.lookup_cook(cache_dir, output_path, sig)
           return CookResult.new(
             input_path: input_path,
@@ -522,7 +558,7 @@ module Strata
             else
               Luster.read(input_path, color_space: Luster::ColorSpace::SRGB)
             end
-      cooked, normal_img = cook_image_with_normal(img, options, overlay_image: preloaded_overlay)
+      cooked, normal_img = cook_image_with_normal(img, options, overlay_image: preloaded_overlay, lut_data: preloaded_lut)
       normal_out_path : String? = nil
 
       if options.normal_only?
@@ -603,7 +639,7 @@ module Strata
         n_abs = normal_out_path.try { |norm_path| File.expand_path(norm_path) }
         n_hash = n_abs.try { |norm_path| BuildCache.file_sha256(norm_path) }
         post_sig = if File.expand_path(input_path) == File.expand_path(output_path)
-                     compute_cook_signature(out_hash, ov_hash, options, frame, only_layers, exclude_layers, include_hidden)
+                     compute_cook_signature(out_hash, ov_hash, resolved_lut_hash, options, frame, only_layers, exclude_layers, include_hidden)
                    end
         BuildCache.store_cook(
           cache_dir,
@@ -661,6 +697,14 @@ module Strata
         overlay_abs = File.expand_path(ov_path)
       end
 
+      lut_data : Codec::CubeLut::Data? = nil
+      lut_hash : String? = nil
+      if lp = options.lut_path
+        Codec::CubeLut.validate_strength!(options.lut_strength)
+        lut_data = Codec::CubeLut.load_file(lp)
+        lut_hash = BuildCache.file_sha256(lp) if options.cache_dir
+      end
+
       exts = in_place ? RASTER_IMAGE_EXTS : IMAGE_EXTS
       files = [] of String
       Util.collect_files(source_dir, exts, recursive, files)
@@ -704,7 +748,9 @@ module Strata
             input_path,
             file_opts,
             preloaded_overlay: overlay_img,
-            overlay_hash: ov_hash
+            overlay_hash: ov_hash,
+            preloaded_lut: lut_data,
+            lut_hash: lut_hash
           )
         else
           rel = Path[File.expand_path(input_path)].relative_to(src_abs).to_s.tr("\\", "/")
@@ -717,7 +763,9 @@ module Strata
             dest_path,
             options,
             preloaded_overlay: overlay_img,
-            overlay_hash: ov_hash
+            overlay_hash: ov_hash,
+            preloaded_lut: lut_data,
+            lut_hash: lut_hash
           )
         end
       end
@@ -726,6 +774,7 @@ module Strata
     private def self.compute_cook_signature(
       input_hash : String,
       overlay_hash : String,
+      lut_hash : String,
       options : CookOptions,
       frame : Int32,
       only_layers : Array(String)?,
@@ -736,6 +785,7 @@ module Strata
       digest.update("strata-cook-v1:#{Strata::VERSION}\n")
       digest.update("#{input_hash}\n")
       digest.update("#{overlay_hash}\n")
+      digest.update("#{lut_hash}\n")
       digest.update("#{options.options_signature}\n")
       digest.update("#{frame}|#{only_layers.try(&.join(','))}|#{exclude_layers.try(&.join(','))}|#{include_hidden}\n")
       digest.final.hexstring
