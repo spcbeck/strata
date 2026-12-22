@@ -614,6 +614,16 @@ module Strata
         opts.on("--min-fill-ratio RATIO", "Minimum atlas page fill ratio [0..1]") { |v| cli_override.min_fill_ratio = v.to_f64 }
         opts.on("--is-atlas", "Treat audited images as atlas pages (escalates size_limit downscale to error)") { cli_override.is_atlas = true }
         opts.on("--expect-premultiplied", "Audit Godot .import process/premult_alpha=true") { cli_override.expect_premultiplied = true }
+        opts.on("--palette PATH", "Verify pixel RGBs belong to palette file (.hex, .gpl, .pal, .json, .png)") { |v| cli_override.palette = v }
+        opts.on("--palette-tolerance F", "Allowed OKLab distance for palette matching (default: 0.0 exact)") do |v|
+          tol = v.to_f64
+          raise ValidationError.new("palette_tolerance must be finite and >= 0 (got #{v})") if !tol.finite? || tol < 0.0
+          cli_override.palette_tolerance = tol
+        end
+        opts.on("--palette-alpha-threshold N", "Ignore pixels with alpha < N [0..255] in palette/color checks (default: 128)") do |v|
+          cli_override.palette_alpha_threshold = parse_u8_flag("--palette-alpha-threshold", v).to_i32
+        end
+        opts.on("--max-colors N", "Maximum unique RGB colors allowed (>= 1)") { |v| cli_override.max_colors = v.to_i32 }
         opts.on("--target NAME", "Target engine (godot4 or generic)") do |v|
           Strata.parse_target(v)
           cli_override.target = v

@@ -2,6 +2,7 @@ require "json"
 require "yaml"
 require "luster"
 require "./geometry"
+require "./codec/palette"
 require "./util"
 require "./parallel"
 require "./transforms/trim"
@@ -103,6 +104,10 @@ module Strata
       property strict : Bool? = nil
       property is_atlas : Bool? = nil
       property expect_premultiplied : Bool? = nil
+      property palette : String? = nil
+      property palette_tolerance : Float64? = nil
+      property palette_alpha_threshold : Int32? = nil
+      property max_colors : Int32? = nil
     end
 
     struct RuleOverride
@@ -126,6 +131,15 @@ module Strata
         end
         if tgt = @target
           Strata.parse_target(tgt)
+        end
+        if tol = @palette_tolerance
+          raise ValidationError.new("palette_tolerance must be finite and >= 0 (got #{tol})") if !tol.finite? || tol < 0.0
+        end
+        if thr = @palette_alpha_threshold
+          raise ValidationError.new("palette_alpha_threshold must be between 0 and 255 (got #{thr})") if thr < 0 || thr > 255
+        end
+        if mc = @max_colors
+          raise ValidationError.new("max_colors must be >= 1 (got #{mc})") if mc < 1
         end
       end
 
@@ -203,6 +217,18 @@ module Strata
         unless @expect_premultiplied.nil?
           out.expect_premultiplied = @expect_premultiplied
         end
+        if val = @palette
+          out.palette = val
+        end
+        if val = @palette_tolerance
+          out.palette_tolerance = val
+        end
+        if val = @palette_alpha_threshold
+          out.palette_alpha_threshold = val
+        end
+        if val = @max_colors
+          out.max_colors = val
+        end
         out
       end
     end
@@ -240,6 +266,10 @@ module Strata
         ovr.strict = @strict
         ovr.is_atlas = @is_atlas
         ovr.expect_premultiplied = @expect_premultiplied
+        ovr.palette = @palette
+        ovr.palette_tolerance = @palette_tolerance
+        ovr.palette_alpha_threshold = @palette_alpha_threshold
+        ovr.max_colors = @max_colors
         ovr
       end
     end
@@ -276,13 +306,22 @@ module Strata
                    RuleManifestFile.from_json(raw)
                  end
 
-        if defs = parsed.defaults
+        manifest_base_dir = File.dirname(File.expand_path(path))
+        defaults = parsed.defaults
+        if defs = defaults
+          if (pal = defs.palette) && !Path[pal].absolute?
+            defs.palette = File.expand_path(pal, manifest_base_dir)
+          end
           defs.validate!
+          defaults = defs
         end
 
         compiled = (parsed.rules || [] of RuleEntry).map do |entry|
           raise ValidationError.new("Check rule config glob cannot be empty") if entry.glob.strip.empty?
           ovr = entry.to_override
+          if (pal = ovr.palette) && !Path[pal].absolute?
+            ovr.palette = File.expand_path(pal, manifest_base_dir)
+          end
           ovr.validate!
           norm_glob = entry.glob.tr("\\", "/")
           CompiledRule.new(
@@ -294,9 +333,9 @@ module Strata
         end
 
         new(
-          defaults: parsed.defaults,
+          defaults: defaults,
           rules: compiled,
-          base_dir: File.dirname(File.expand_path(path))
+          base_dir: manifest_base_dir
         )
       rescue ex : ValidationError
         raise ex
@@ -366,6 +405,10 @@ module Strata
       property? strict : Bool
       property? is_atlas : Bool
       property expect_premultiplied : Bool?
+      property palette : String?
+      property palette_tolerance : Float64
+      property palette_alpha_threshold : Int32
+      property max_colors : Int32?
       property jobs : Int32
       property rule_manifest : RuleManifest?
 
@@ -394,6 +437,10 @@ module Strata
         @strict : Bool = false,
         @is_atlas : Bool = false,
         @expect_premultiplied : Bool? = nil,
+        @palette : String? = nil,
+        @palette_tolerance : Float64 = 0.0,
+        @palette_alpha_threshold : Int32 = 128,
+        @max_colors : Int32? = nil,
         @jobs : Int32 = Parallel.default_jobs,
         @rule_manifest : RuleManifest? = nil,
       )
@@ -402,6 +449,15 @@ module Strata
         @aspect_ratio = aspect_ratio.is_a?(AspectRatio) ? aspect_ratio : aspect_ratio.try { |raw| AspectRatio.parse(raw) }
         if !@aspect_tolerance.finite? || @aspect_tolerance < 0.0
           raise ValidationError.new("aspect_tolerance must be finite and >= 0 (got #{@aspect_tolerance})")
+        end
+        if !@palette_tolerance.finite? || @palette_tolerance < 0.0
+          raise ValidationError.new("palette_tolerance must be finite and >= 0 (got #{@palette_tolerance})")
+        end
+        if @palette_alpha_threshold < 0 || @palette_alpha_threshold > 255
+          raise ValidationError.new("palette_alpha_threshold must be between 0 and 255 (got #{@palette_alpha_threshold})")
+        end
+        if (mc = @max_colors) && mc < 1
+          raise ValidationError.new("max_colors must be >= 1 (got #{mc})")
         end
       end
 
@@ -434,6 +490,8 @@ module Strata
           @forbid_unused_alpha ||
           @forbid_fully_transparent ||
           @forbid_semitransparent ||
+          !@palette.nil? ||
+          !@max_colors.nil? ||
           @target == Target::Godot4
       end
     end
@@ -465,9 +523,18 @@ module Strata
       end
 
       files_with_roots = collect_images_with_roots(paths)
-      per_file_results = Parallel.map(files_with_roots, jobs: config.jobs) do |(path, root_dir)|
-        file_cfg = config.resolve_for_path(path, root_dir)
-        {file_cfg.strict?, check_file(path, file_cfg)}
+      resolved_items = files_with_roots.map do |(path, root_dir)|
+        {path, config.resolve_for_path(path, root_dir)}
+      end
+      palette_cache = {} of String => Codec::Palette
+      resolved_items.each do |(_, file_cfg)|
+        if pal_path = file_cfg.palette
+          abs_pal = File.expand_path(pal_path)
+          palette_cache[abs_pal] ||= Codec::Palette.load_file(pal_path)
+        end
+      end
+      per_file_results = Parallel.map(resolved_items, jobs: config.jobs) do |(path, file_cfg)|
+        {file_cfg.strict?, check_file(path, file_cfg, palette_cache)}
       end
       issues = [] of Issue
       strict_warning_failed = false
@@ -574,7 +641,11 @@ module Strata
       )
     end
 
-    private def self.check_file(path : String, config : Config) : Array(Issue)
+    private def self.check_file(
+      path : String,
+      config : Config,
+      palette_cache : Hash(String, Codec::Palette)? = nil,
+    ) : Array(Issue)
       issues = [] of Issue
       begin
         info = Luster.inspect_file(path)
@@ -648,11 +719,13 @@ module Strata
           issues << Issue.new(path, "strata.require_even_dimensions", Severity::Error, "Dimensions #{info.width}x#{info.height} are not even")
         end
 
+        needs_palette_check = !config.palette.nil? || !config.max_colors.nil?
         needs_metrics = !config.max_transparent_ratio.nil? ||
                         !config.max_wasted_margin_ratio.nil? ||
                         config.forbid_unused_alpha? ||
                         config.forbid_fully_transparent? ||
-                        config.forbid_semitransparent?
+                        config.forbid_semitransparent? ||
+                        needs_palette_check
         import_path = "#{path}.import"
         parsed_import = if config.target == Target::Godot4 && File.file?(import_path)
                           Godot::ImportAuditor.parse(File.read(import_path))
@@ -689,6 +762,10 @@ module Strata
           if config.forbid_semitransparent? && metrics.semitransparent_pixels > 0
             issues << Issue.new(path, "strata.semitransparent_pixels", Severity::Warning, "Image contains #{metrics.semitransparent_pixels} semitransparent pixel(s)")
           end
+
+          if needs_palette_check
+            check_palette_and_colors(path, img, config, palette_cache, issues)
+          end
         end
 
         if parsed_import
@@ -709,6 +786,104 @@ module Strata
         issues << Issue.new(path, "strata.decode_error", Severity::Error, ex.message || "Failed to inspect 2D image")
       end
       issues
+    end
+
+    private def self.check_palette_and_colors(
+      path : String,
+      img : Luster::Image,
+      config : Config,
+      palette_cache : Hash(String, Codec::Palette)?,
+      issues : Array(Issue),
+    ) : Nil
+      pal_path = config.palette
+      pal : Codec::Palette? = if pp = pal_path
+        abs_pp = File.expand_path(pp)
+        palette_cache.try(&.[abs_pp]?) || Codec::Palette.load_file(pp)
+      end
+      max_c = config.max_colors
+      alpha_thr = config.palette_alpha_threshold
+      tol = config.palette_tolerance
+      tol_sq = (tol * tol).to_f32
+      srgb_source = img.color_space.srgb?
+      srgb_lut = (pal && tol > 0.0) ? Luster::ColorSpace.u8_to_f32_lut(true) : nil
+      pal_oklab = (pal && tol > 0.0) ? pal.oklab_entries : nil
+
+      unique_rgbs = max_c ? Set(UInt32).new : nil
+      offending_rgbs = pal ? Set(UInt32).new : nil
+      match_cache = (pal && tol > 0.0) ? ({} of UInt32 => Bool) : nil
+      checked_pixels = 0_i64
+      bad_pixels = 0_i64
+
+      pix = img.pixels
+      total = img.width * img.height
+      i = 0
+      while i < total
+        off = i * 4
+        a_u8 = (pix[off + 3].clamp(0.0_f32, 1.0_f32) * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8
+        if a_u8.to_i32 >= alpha_thr
+          checked_pixels += 1_i64
+          r_u8, g_u8, b_u8 = if srgb_source
+                               {
+                                 Luster::ColorSpace.linear_to_srgb_u8(pix[off]),
+                                 Luster::ColorSpace.linear_to_srgb_u8(pix[off + 1]),
+                                 Luster::ColorSpace.linear_to_srgb_u8(pix[off + 2]),
+                               }
+                             else
+                               {
+                                 (pix[off].clamp(0.0_f32, 1.0_f32) * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8,
+                                 (pix[off + 1].clamp(0.0_f32, 1.0_f32) * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8,
+                                 (pix[off + 2].clamp(0.0_f32, 1.0_f32) * 255.0_f32 + 0.5_f32).clamp(0.0_f32, 255.0_f32).to_u8,
+                               }
+                             end
+          key = Codec::Palette.pack_rgb(r_u8, g_u8, b_u8)
+          unique_rgbs << key if unique_rgbs
+
+          if active_pal = pal
+            matched = if tol == 0.0
+                        active_pal.contains_rgb?(r_u8, g_u8, b_u8)
+                      elsif (cache = match_cache) && (cached = cache[key]?) != nil
+                        cached
+                      elsif (labs = pal_oklab) && (lut = srgb_lut)
+                        cl, ca, cb = Codec::Palette.rgb_to_oklab(r_u8, g_u8, b_u8, lut)
+                        ok = labs.any? do |(kl, ka, kb)|
+                          dl = cl - kl
+                          da = ca - ka
+                          db = cb - kb
+                          dl * dl + da * da + db * db <= tol_sq
+                        end
+                        match_cache[key] = ok if match_cache
+                        ok
+                      else
+                        false
+                      end
+            unless matched
+              bad_pixels += 1_i64
+              offending_rgbs << key if offending_rgbs
+            end
+          end
+        end
+        i += 1
+      end
+
+      if max_c && unique_rgbs && unique_rgbs.size > max_c
+        issues << Issue.new(
+          path,
+          "strata.max_colors",
+          Severity::Error,
+          "Unique RGB color count #{unique_rgbs.size} exceeds max_colors #{max_c}"
+        )
+      end
+
+      if (pp = pal_path) && offending_rgbs && bad_pixels > 0
+        pct = checked_pixels > 0 ? ((bad_pixels.to_f64 / checked_pixels.to_f64) * 100.0).round(2) : 0.0
+        samples = offending_rgbs.to_a.sort!.first(5).map { |rgb_key| "##{rgb_key.to_s(16).rjust(6, '0')}" }
+        issues << Issue.new(
+          path,
+          "strata.palette_mismatch",
+          Severity::Error,
+          "#{bad_pixels}/#{checked_pixels} pixel(s) (#{pct}%) in #{offending_rgbs.size} off-palette color(s) (e.g. #{samples.join(", ")}) not in palette '#{pp}'"
+        )
+      end
     end
 
     private def self.collect_images_with_roots(paths : Array(String)) : Array({String, String?})

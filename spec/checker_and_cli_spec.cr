@@ -438,4 +438,56 @@ describe "Strata Cooker, Checker, Godot 2D ImportAuditor, and CLI" do
       Luster.inspect_file(out_webp).lossless?.should be_true
     end
   end
+
+  it "audits --palette, --palette-alpha-threshold, --palette-tolerance, and --max-colors via CLI" do
+    with_temp_dir do |dir|
+      pal_path = File.join(dir, "ui.hex")
+      File.write(pal_path, "#ff0000\n#0000ff\n")
+
+      # Exact match sprite with faint AA fringe (alpha = 64 < default threshold 128)
+      ok_png = File.join(dir, "ok.png")
+      ok_img = Luster::Image.new(2, 1, Luster::ColorSpace::SRGB)
+      ok_img.set_pixel(0, 0, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+      ok_img.set_pixel(1, 0, 0.0_f32, 1.0_f32, 0.0_f32, 64.0_f32 / 255.0_f32)
+      Luster.write(ok_png, ok_img)
+
+      stdout = IO::Memory.new
+      stderr = IO::Memory.new
+      # Default threshold 128 ignores faint green AA fringe -> pass
+      Strata::CLI.run(["check", ok_png, "--palette", pal_path, "--max-colors", "2"], stdout, stderr).should eq(0)
+
+      # Strict alpha threshold 1 catches the fringe -> exit 2 with sample hex
+      stdout.clear
+      Strata::CLI.run(["check", ok_png, "--palette", pal_path, "--palette-alpha-threshold", "1", "--json"], stdout, stderr).should eq(2)
+      parsed = JSON.parse(stdout.to_s)
+      issue = parsed["issues"].as_a.find! { |item| item["rule"].as_s == "strata.palette_mismatch" }
+      issue["message"].as_s.should contain("#00ff00")
+
+      # Near-match color passes with OKLab tolerance and fails exact/tight check
+      near_png = File.join(dir, "near.png")
+      near_img = Luster::Image.new(2, 1, Luster::ColorSpace::SRGB)
+      near_img.set_pixel(0, 0, Luster::ColorSpace.srgb_u8_to_linear(250_u8), 0.0_f32, 0.0_f32, 1.0_f32)
+      near_img.set_pixel(1, 0, 0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32)
+      Luster.write(near_png, near_img)
+
+      stdout.clear
+      Strata::CLI.run(["check", near_png, "--palette", pal_path], stdout, stderr).should eq(2)
+      stdout.clear
+      Strata::CLI.run(["check", near_png, "--palette", pal_path, "--palette-tolerance", "0.05"], stdout, stderr).should eq(0)
+
+      # Off-palette distant color still fails tolerant check and triggers max_colors
+      bad_png = File.join(dir, "bad.png")
+      bad_img = Luster::Image.new(3, 1, Luster::ColorSpace::SRGB)
+      bad_img.set_pixel(0, 0, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+      bad_img.set_pixel(1, 0, 0.0_f32, 1.0_f32, 0.0_f32, 1.0_f32)
+      bad_img.set_pixel(2, 0, 0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32)
+      Luster.write(bad_png, bad_img)
+
+      stdout.clear
+      Strata::CLI.run(["check", bad_png, "--palette", pal_path, "--palette-tolerance", "0.05", "--max-colors", "2", "--json"], stdout, stderr).should eq(2)
+      bad_rules = JSON.parse(stdout.to_s)["issues"].as_a.map(&.["rule"].as_s)
+      bad_rules.should contain("strata.palette_mismatch")
+      bad_rules.should contain("strata.max_colors")
+    end
+  end
 end

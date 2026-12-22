@@ -515,4 +515,50 @@ describe "Strata 2D UI Cooking, Validation & Incremental Atlas Pipeline" do
       pack_json["manifest"]["file_size"].as_i64.should eq(expected_file_size)
     end
   end
+
+  it "resolves relative palette paths and applies per-glob palette and max_colors overrides in RuleManifest" do
+    with_temp_dir do |dir|
+      pal_dir = File.join(dir, "palettes")
+      icons_dir = File.join(dir, "icons")
+      bg_dir = File.join(dir, "backgrounds")
+      FileUtils.mkdir_p(pal_dir)
+      FileUtils.mkdir_p(icons_dir)
+      FileUtils.mkdir_p(bg_dir)
+
+      File.write(File.join(pal_dir, "hud.hex"), "#ff0000\n#ffffff\n")
+
+      bad_icon = File.join(icons_dir, "alert.png")
+      icon_img = Luster::Image.new(2, 1, Luster::ColorSpace::SRGB)
+      icon_img.set_pixel(0, 0, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+      icon_img.set_pixel(1, 0, 0.0_f32, 1.0_f32, 0.0_f32, 1.0_f32)
+      Luster.write(bad_icon, icon_img)
+
+      bg_png = File.join(bg_dir, "sky.png")
+      bg_img = Luster::Image.new(3, 1, Luster::ColorSpace::SRGB)
+      bg_img.set_pixel(0, 0, 0.1_f32, 0.2_f32, 0.4_f32, 1.0_f32)
+      bg_img.set_pixel(1, 0, 0.2_f32, 0.3_f32, 0.5_f32, 1.0_f32)
+      bg_img.set_pixel(2, 0, 0.3_f32, 0.4_f32, 0.6_f32, 1.0_f32)
+      Luster.write(bg_png, bg_img)
+
+      rules_yml = File.join(dir, "strata_check.yml")
+      File.write(rules_yml, <<-YAML)
+        rules:
+          - glob: "icons/*.png"
+            palette: "palettes/hud.hex"
+            palette_alpha_threshold: 1
+            max_colors: 1
+          - glob: "backgrounds/*.png"
+            max_colors: 4
+        YAML
+
+      stdout = IO::Memory.new
+      stderr = IO::Memory.new
+      Strata::CLI.run(["check", icons_dir, bg_dir, "--config", rules_yml, "--json"], stdout, stderr).should eq(2)
+      parsed = JSON.parse(stdout.to_s)
+      issues = parsed["issues"].as_a
+      issues.size.should eq(2)
+      issues.map(&.["path"].as_s).uniq!.should eq([bad_icon])
+      issues.map(&.["rule"].as_s).sort!.should eq(["strata.max_colors", "strata.palette_mismatch"])
+    end
+  end
 end
