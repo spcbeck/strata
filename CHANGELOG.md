@@ -4,6 +4,17 @@ All notable changes to `strata` are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+
+### Added
+* **2D bevel & height-to-normal generation (`Strata::Transforms::BevelNormal`, `cook`, `pack`):** Added 2D normal-map generation with configurable bevel, height, luma weights, filter, and normal-only/auto-normal modes.
+* **`.cube` 3D LUT color grading (`Strata::Codec::CubeLut`, `cook`, `pack`, `tileset`):** Added `.cube` LUT loading and trilinear color grading with configurable strength and color space.
+* **Fixed palette remapping & Bayer dithering (`Strata::Codec::Palette`, `Transforms::Quantize`):** Added external palette loading, Oklab nearest-color remapping, and ordered Bayer dithering across `cook`, `pack`, and `tileset`.
+* **Palette & max-colors auditing (`Strata::Checker`, `CLI`):** Added palette compliance and maximum unique color count budget checks.
+
+### Changed
+* **Dependencies:** Updated `luster` requirement to `~> 0.13.0`.
+
 ### Added
 * **Packing Density, Bleed, Quantization & PNG Compression Quality Upgrades (`MaxRectsBin`, `Packer`, `Rgba8Image`, `Transforms::Quantize`, `Strata::Codec::FastPng`, `CLI`):**
   * Added `Heuristic::CP` (`--heuristic cp`, ContactPoint bin-packing heuristic) and upgraded `--heuristic best` (the default) to evaluate multi-sort candidate orders (`max-side`, `area`, `perimeter`) across `BSSF`/`BLSF`/`BAF` (plus `CP` on sets/pages `<= 350` sprites) with two-phase 2D binary-search page compaction (skipping full overflow pages), lifting benchmark fill ratios to **88.2%** (`small_ui`), **92.0%** (`medium_sprites`), and **91.9%** (`large_atlas`).
