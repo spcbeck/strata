@@ -1,25 +1,99 @@
 require "crimage"
+require "json"
 require "luster"
 require "../codec/fast_png"
+require "../codec/palette"
 require "../errors"
 
 module Strata
   module Transforms
-    # Median-cut 8-bit PNG palette quantization with optional Floyd-Steinberg dithering.
+    # Median-cut 8-bit PNG palette quantization and fixed-palette remapping with
+    # optional Floyd-Steinberg or ordered Bayer dithering.
     module Quantize
+      enum DitherMode
+        None
+        FloydSteinberg
+        Bayer2
+        Bayer4
+        Bayer8
+
+        def self.parse(str : String) : DitherMode
+          case str.strip.downcase
+          when "none", "off"                              then None
+          when "floyd-steinberg", "floyd_steinberg", "fs" then FloydSteinberg
+          when "bayer2", "bayer2x2"                       then Bayer2
+          when "bayer4", "bayer4x4", "bayer"              then Bayer4
+          when "bayer8", "bayer8x8"                       then Bayer8
+          else
+            raise ValidationError.new("Unsupported dither mode '#{str}' (expected none, floyd-steinberg, bayer2, bayer4, or bayer8)")
+          end
+        end
+
+        def label : String
+          case self
+          in None           then "none"
+          in FloydSteinberg then "floyd-steinberg"
+          in Bayer2         then "bayer2"
+          in Bayer4         then "bayer4"
+          in Bayer8         then "bayer8"
+          end
+        end
+
+        def to_json(json : JSON::Builder) : Nil
+          json.string(label)
+        end
+
+        def self.new(pull : JSON::PullParser) : self
+          parse(pull.read_string)
+        end
+      end
+
+      private BAYER_2 = StaticArray[
+        0, 2,
+        3, 1,
+      ]
+
+      private BAYER_4 = StaticArray[
+        0, 8, 2, 10,
+        12, 4, 14, 6,
+        3, 11, 1, 9,
+        15, 7, 13, 5,
+      ]
+
+      private BAYER_8 = StaticArray[
+        0, 32, 8, 40, 2, 34, 10, 42,
+        48, 16, 56, 24, 50, 18, 58, 26,
+        12, 44, 4, 36, 14, 46, 6, 38,
+        60, 28, 52, 20, 62, 30, 54, 22,
+        3, 35, 11, 43, 1, 33, 9, 41,
+        51, 19, 59, 27, 49, 17, 57, 25,
+        15, 47, 7, 39, 13, 45, 5, 37,
+        63, 31, 55, 23, 61, 29, 53, 21,
+      ]
+
       private record BoxColor, r : UInt8, g : UInt8, b : UInt8, a : UInt8, weight : Int32
+
+      def self.validate_dither_strength!(strength : Float64) : Nil
+        if !strength.finite? || strength < 0.0
+          raise ValidationError.new("dither_strength must be finite and >= 0 (got #{strength})")
+        end
+      end
 
       def self.quantize_to_paletted(
         image : Luster::Image,
         max_colors : Int32 = 256,
         dither : Bool = true,
+        dither_mode : DitherMode? = nil,
+        dither_strength : Float64 = 1.0,
       ) : CrImage::Paletted
         quantize_rgba8_to_paletted(
           slice_to_srgb_rgba8(image),
           image.width,
           image.height,
           max_colors: max_colors,
-          dither: dither
+          dither: dither,
+          dither_mode: dither_mode,
+          dither_strength: dither_strength
         )
       end
 
@@ -29,10 +103,14 @@ module Strata
         h : Int32,
         max_colors : Int32 = 256,
         dither : Bool = true,
+        dither_mode : DitherMode? = nil,
+        dither_strength : Float64 = 1.0,
       ) : CrImage::Paletted
         if max_colors < 2 || max_colors > 256
           raise ValidationError.new("quantize_colors must be between 2 and 256 (got #{max_colors})")
         end
+        validate_dither_strength!(dither_strength)
+        effective_mode = dither_mode || (dither ? DitherMode::FloydSteinberg : DitherMode::None)
 
         total = w * h
 
@@ -78,13 +156,138 @@ module Strata
         palette = CrImage::Color::Palette.new(pal_colors)
         indices = Bytes.new(total, 0_u8)
 
-        if dither
+        case effective_mode
+        when .none?
+          map_nearest(rgba, total, palette_tuples, has_transparent, indices)
+        when .floyd_steinberg?
           map_dithered(rgba, w, h, palette_tuples, has_transparent, indices)
         else
-          map_nearest(rgba, total, palette_tuples, has_transparent, indices)
+          map_bayer(rgba, w, h, palette_tuples, has_transparent, indices, effective_mode, dither_strength)
         end
 
         CrImage::Paletted.new(indices, w, CrImage.rect(0, 0, w, h), palette)
+      end
+
+      # Remaps RGB of every pixel with `alpha > 0` to the nearest OKLab color in `palette`,
+      # preserving original alpha values and keeping bleed RGB intact on `alpha == 0` pixels.
+      def self.remap_rgba8_to_palette(
+        rgba : Bytes,
+        w : Int32,
+        h : Int32,
+        palette : Codec::Palette,
+        dither_mode : DitherMode = DitherMode::FloydSteinberg,
+        dither_strength : Float64 = 1.0,
+      ) : Bytes
+        validate_dither_strength!(dither_strength)
+        out = rgba.dup
+        total = w * h
+        colors = palette.colors
+        pal_oklab = palette.oklab_entries
+        cache = {} of UInt32 => Int32
+        srgb_lut = Luster::ColorSpace.u8_to_f32_lut(true)
+
+        case dither_mode
+        when .none?
+          i = 0
+          while i < total
+            off = i * 4
+            if rgba[off + 3] > 0_u8
+              r = rgba[off]
+              g = rgba[off + 1]
+              b = rgba[off + 2]
+              idx = nearest_rgb_cached(r, g, b, pal_oklab, cache, srgb_lut)
+              pr, pg, pb = colors[idx]
+              out[off] = pr
+              out[off + 1] = pg
+              out[off + 2] = pb
+            end
+            i += 1
+          end
+        when .floyd_steinberg?
+          buf = Array(Float32).new(total * 3) do |pos|
+            pix_i = pos // 3
+            ch = pos % 3
+            rgba[pix_i * 4 + ch].to_f32
+          end
+          h.times do |y|
+            forward = y.even?
+            x = forward ? 0 : (w - 1)
+            dir = forward ? 1 : -1
+            w.times do
+              pix_idx = y * w + x
+              off4 = pix_idx * 4
+              if rgba[off4 + 3] == 0_u8
+                x += dir
+                next
+              end
+              off3 = pix_idx * 3
+              orig_r = buf[off3].clamp(0.0_f32, 255.0_f32)
+              orig_g = buf[off3 + 1].clamp(0.0_f32, 255.0_f32)
+              orig_b = buf[off3 + 2].clamp(0.0_f32, 255.0_f32)
+              qr = orig_r.round.to_u8
+              qg = orig_g.round.to_u8
+              qb = orig_b.round.to_u8
+              idx = nearest_rgb_cached(qr, qg, qb, pal_oklab, cache, srgb_lut)
+              pr, pg, pb = colors[idx]
+              out[off4] = pr
+              out[off4 + 1] = pg
+              out[off4 + 2] = pb
+              er = orig_r - pr.to_f32
+              eg = orig_g - pg.to_f32
+              eb = orig_b - pb.to_f32
+              diffuse_error_rgb(buf, rgba, w, h, x + dir, y, er, eg, eb, 7.0_f32 / 16.0_f32)
+              diffuse_error_rgb(buf, rgba, w, h, x - dir, y + 1, er, eg, eb, 3.0_f32 / 16.0_f32)
+              diffuse_error_rgb(buf, rgba, w, h, x, y + 1, er, eg, eb, 5.0_f32 / 16.0_f32)
+              diffuse_error_rgb(buf, rgba, w, h, x + dir, y + 1, er, eg, eb, 1.0_f32 / 16.0_f32)
+              x += dir
+            end
+          end
+        else
+          spread = bayer_spread(colors.size, dither_strength)
+          h.times do |y|
+            w.times do |x|
+              pix_idx = y * w + x
+              off = pix_idx * 4
+              next if rgba[off + 3] == 0_u8
+              bias = bayer_bias(x, y, dither_mode) * spread
+              qr = (rgba[off].to_f32 + bias).round.clamp(0.0_f32, 255.0_f32).to_u8
+              qg = (rgba[off + 1].to_f32 + bias).round.clamp(0.0_f32, 255.0_f32).to_u8
+              qb = (rgba[off + 2].to_f32 + bias).round.clamp(0.0_f32, 255.0_f32).to_u8
+              idx = nearest_rgb_cached(qr, qg, qb, pal_oklab, cache, srgb_lut)
+              pr, pg, pb = colors[idx]
+              out[off] = pr
+              out[off + 1] = pg
+              out[off + 2] = pb
+            end
+          end
+        end
+
+        out
+      end
+
+      def self.remap_image_to_palette(
+        image : Luster::Image,
+        palette : Codec::Palette,
+        dither_mode : DitherMode = DitherMode::FloydSteinberg,
+        dither_strength : Float64 = 1.0,
+      ) : Luster::Image
+        rgba = slice_to_srgb_rgba8(image)
+        remapped = remap_rgba8_to_palette(rgba, image.width, image.height, palette, dither_mode: dither_mode, dither_strength: dither_strength)
+        dst = Luster::Image.new(image.width, image.height, Luster::ColorSpace::SRGB)
+        pix = dst.pixels
+        srgb_lut = Luster::ColorSpace.u8_to_f32_lut(true)
+        inv_255 = 1.0_f32 / 255.0_f32
+        total = image.width * image.height
+        i = 0
+        while i < total
+          off = i * 4
+          pix[off] = srgb_lut.unsafe_fetch(remapped[off].to_i32)
+          pix[off + 1] = srgb_lut.unsafe_fetch(remapped[off + 1].to_i32)
+          pix[off + 2] = srgb_lut.unsafe_fetch(remapped[off + 2].to_i32)
+          pix[off + 3] = remapped[off + 3].to_f32 * inv_255
+          i += 1
+        end
+        dst
       end
 
       def self.try_exact_paletted_rgba8(
@@ -117,8 +320,10 @@ module Strata
         max_colors : Int32 = 256,
         dither : Bool = true,
         png_level : PngCompressionLevel = PngCompressionLevel::Default,
+        dither_mode : DitherMode? = nil,
+        dither_strength : Float64 = 1.0,
       ) : Nil
-        paletted = quantize_to_paletted(image, max_colors: max_colors, dither: dither)
+        paletted = quantize_to_paletted(image, max_colors: max_colors, dither: dither, dither_mode: dither_mode, dither_strength: dither_strength)
         Codec::FastPng.write_paletted(io, paletted, png_level)
       end
 
@@ -130,8 +335,10 @@ module Strata
         max_colors : Int32 = 256,
         dither : Bool = true,
         png_level : PngCompressionLevel = PngCompressionLevel::Default,
+        dither_mode : DitherMode? = nil,
+        dither_strength : Float64 = 1.0,
       ) : Nil
-        paletted = quantize_rgba8_to_paletted(rgba, w, h, max_colors: max_colors, dither: dither)
+        paletted = quantize_rgba8_to_paletted(rgba, w, h, max_colors: max_colors, dither: dither, dither_mode: dither_mode, dither_strength: dither_strength)
         Codec::FastPng.write_paletted(io, paletted, png_level)
       end
 
@@ -517,6 +724,121 @@ module Strata
         buf[off + 1] += eg * factor
         buf[off + 2] += eb * factor
         buf[off + 3] += ea * factor
+      end
+
+      private def self.bayer_bias(x : Int32, y : Int32, mode : DitherMode) : Float32
+        case mode
+        in .bayer2?
+          (BAYER_2[(y & 1) * 2 + (x & 1)].to_f32 + 0.5_f32) / 4.0_f32 - 0.5_f32
+        in .bayer4?
+          (BAYER_4[(y & 3) * 4 + (x & 3)].to_f32 + 0.5_f32) / 16.0_f32 - 0.5_f32
+        in .bayer8?
+          (BAYER_8[(y & 7) * 8 + (x & 7)].to_f32 + 0.5_f32) / 64.0_f32 - 0.5_f32
+        in .none?, .floyd_steinberg?
+          0.0_f32
+        end
+      end
+
+      private def self.bayer_spread(palette_size : Int32, strength : Float64) : Float32
+        base = (255.0 / Math.cbrt(Math.max(2, palette_size).to_f64)).clamp(8.0, 64.0)
+        (base * strength).to_f32
+      end
+
+      private def self.map_bayer(
+        rgba : Bytes,
+        w : Int32,
+        h : Int32,
+        palette : Array({UInt8, UInt8, UInt8, UInt8}),
+        has_transparent : Bool,
+        indices : Bytes,
+        mode : DitherMode,
+        strength : Float64,
+      ) : Nil
+        srgb_lut = Luster::ColorSpace.u8_to_f32_lut(true)
+        palette_oklab = palette.map { |(r, g, b, a)| rgba_to_oklab(r, g, b, a, srgb_lut) }
+        cache = {} of UInt32 => UInt8
+        start_idx = has_transparent ? 1 : 0
+        spread = bayer_spread(palette.size - start_idx, strength)
+
+        h.times do |y|
+          w.times do |x|
+            pix_idx = y * w + x
+            off = pix_idx * 4
+            a = rgba[off + 3]
+            if a == 0_u8 && has_transparent
+              indices[pix_idx] = 0_u8
+              next
+            end
+            bias = bayer_bias(x, y, mode) * spread
+            qr = (rgba[off].to_f32 + bias).round.clamp(0.0_f32, 255.0_f32).to_u8
+            qg = (rgba[off + 1].to_f32 + bias).round.clamp(0.0_f32, 255.0_f32).to_u8
+            qb = (rgba[off + 2].to_f32 + bias).round.clamp(0.0_f32, 255.0_f32).to_u8
+            key = pack_rgba(qr, qg, qb, a)
+            idx = cache[key]?
+            unless idx
+              idx = nearest_palette_index(qr, qg, qb, a, palette_oklab, start_idx, srgb_lut)
+              cache[key] = idx
+            end
+            indices[pix_idx] = idx
+          end
+        end
+      end
+
+      private def self.diffuse_error_rgb(
+        buf : Array(Float32),
+        orig_rgba : Bytes,
+        w : Int32,
+        h : Int32,
+        nx : Int32,
+        ny : Int32,
+        er : Float32,
+        eg : Float32,
+        eb : Float32,
+        factor : Float32,
+      ) : Nil
+        return if nx < 0 || nx >= w || ny < 0 || ny >= h
+        pix_idx = ny * w + nx
+        return if orig_rgba[pix_idx * 4 + 3] == 0_u8
+        off3 = pix_idx * 3
+        buf[off3] += er * factor
+        buf[off3 + 1] += eg * factor
+        buf[off3 + 2] += eb * factor
+      end
+
+      private def self.nearest_rgb_cached(
+        r : UInt8,
+        g : UInt8,
+        b : UInt8,
+        palette_oklab : Array({Float32, Float32, Float32}),
+        cache : Hash(UInt32, Int32),
+        srgb_lut : ::Slice(Float32),
+      ) : Int32
+        key = Codec::Palette.pack_rgb(r, g, b)
+        if cached = cache[key]?
+          return cached
+        end
+        cl, ca, cb = Codec::Palette.rgb_to_oklab(r, g, b, srgb_lut)
+        best_idx = 0
+        best_dist = Float32::MAX
+        i = 0
+        while i < palette_oklab.size
+          kl, ka, kb = palette_oklab[i]
+          dl = cl - kl
+          da = ca - ka
+          db = cb - kb
+          dist = dl * dl + da * da + db * db
+          if dist == 0.0_f32
+            cache[key] = i
+            return i
+          end
+          if dist < best_dist
+            best_dist = dist
+            best_idx = i
+          end
+          i += 1
+        end
+        cache[key] = best_idx
+        best_idx
       end
 
       private def self.nearest_palette_index(

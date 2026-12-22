@@ -6,6 +6,7 @@ require "../cache"
 require "../util"
 require "../codec/aseprite"
 require "../codec/cube_lut"
+require "../codec/palette"
 require "../parallel"
 require "../transforms/trim"
 require "../transforms/resize"
@@ -51,6 +52,9 @@ module Strata
       property res_root : String?
       property quantize_colors : Int32?
       property? dither : Bool
+      property dither_mode : Transforms::Quantize::DitherMode
+      property dither_strength : Float64
+      property palette_path : String?
       property companion_suffixes : Array(String)?
       property? emit_godot_canvas_texture : Bool
       property? emit_godot_polygon_mesh : Bool
@@ -109,6 +113,9 @@ module Strata
         @res_root : String? = nil,
         @quantize_colors : Int32? = nil,
         @dither : Bool = true,
+        dither_mode : (Transforms::Quantize::DitherMode | String)? = nil,
+        @dither_strength : Float64 = 1.0,
+        @palette_path : String? = nil,
         @companion_suffixes : Array(String)? = nil,
         @emit_godot_canvas_texture : Bool = false,
         @emit_godot_polygon_mesh : Bool = false,
@@ -143,6 +150,38 @@ module Strata
                          else                                               parse_normal_filter(normal_filter)
                          end
         @lut_space = lut_space.is_a?(Codec::CubeLut::ColorSpace) ? lut_space : Codec::CubeLut::ColorSpace.parse(lut_space)
+        @dither_mode = case dither_mode
+                       when Transforms::Quantize::DitherMode
+                         @dither = !dither_mode.none?
+                         dither_mode
+                       when String
+                         parsed = Transforms::Quantize::DitherMode.parse(dither_mode)
+                         @dither = !parsed.none?
+                         parsed
+                       else
+                         @dither ? Transforms::Quantize::DitherMode::FloydSteinberg : Transforms::Quantize::DitherMode::None
+                       end
+      end
+
+      def dither=(value : Bool) : Bool
+        @dither = value
+        if !value
+          @dither_mode = Transforms::Quantize::DitherMode::None
+        elsif @dither_mode.none?
+          @dither_mode = Transforms::Quantize::DitherMode::FloydSteinberg
+        end
+        value
+      end
+
+      def dither_mode=(value : Transforms::Quantize::DitherMode | String) : Transforms::Quantize::DitherMode
+        parsed = value.is_a?(Transforms::Quantize::DitherMode) ? value : Transforms::Quantize::DitherMode.parse(value)
+        @dither_mode = parsed
+        @dither = !parsed.none?
+        parsed
+      end
+
+      def effective_dither_mode : Transforms::Quantize::DitherMode
+        @dither ? @dither_mode : Transforms::Quantize::DitherMode::None
       end
 
       def lut_space=(value : String) : Codec::CubeLut::ColorSpace
@@ -242,6 +281,8 @@ module Strata
           @res_root.try { |root| File.expand_path(root) },
           @quantize_colors,
           @dither,
+          @dither_mode.label,
+          @dither_strength,
           @companion_suffixes.try(&.join(",")),
           @emit_godot_canvas_texture,
           @emit_godot_polygon_mesh,
@@ -859,6 +900,13 @@ module Strata
           Codec::CubeLut.validate_strength!(options.lut_strength)
           raise ValidationError.new("LUT .cube file not found: '#{lp}'") unless File.file?(lp)
         end
+        if options.palette_path && options.quantize_colors
+          raise ValidationError.new("Cannot combine --palette with --quantize")
+        end
+        Transforms::Quantize.validate_dither_strength!(options.dither_strength)
+        if pal_path = options.palette_path
+          raise ValidationError.new("Palette file not found: '#{pal_path}'") unless File.file?(pal_path)
+        end
       end
 
       private def self.resolve_auto_normal_suffix(options : PackOptions) : String?
@@ -1265,6 +1313,7 @@ module Strata
         end
 
         indexed_pages = pages.map_with_index { |page, page_idx| {page_idx, page} }
+        fixed_palette = options.palette_path.try { |pal_path| Codec::Palette.load_file(pal_path) }
         page_jobs = Math.max(1, Math.min(options.jobs, Math.min(pages.size, 4)))
         encoded_pages = Parallel.map(indexed_pages, jobs: page_jobs) do |(page_idx, page)|
           canvas = CrImage.nrgba(page.width, page.height)
@@ -1294,7 +1343,10 @@ module Strata
             png_level: options.png_level,
             png_auto_palette: options.png_auto_palette?,
             ktx2_mode: options.ktx2_mode,
-            generate_mipmaps: options.generate_mipmaps?
+            generate_mipmaps: options.generate_mipmaps?,
+            dither_mode: options.effective_dither_mode,
+            dither_strength: options.dither_strength,
+            fixed_palette: fixed_palette
           )
 
           page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
@@ -1320,6 +1372,7 @@ module Strata
               )
             end
             comp_quant = is_norm_comp ? nil : options.quantize_colors
+            comp_pal = is_norm_comp ? nil : fixed_palette
             Util.write_nrgba_atomic(
               comp_path,
               comp_canvas,
@@ -1332,7 +1385,10 @@ module Strata
               png_auto_palette: (is_norm_comp ? false : options.png_auto_palette?),
               ktx2_mode: options.ktx2_mode,
               generate_mipmaps: options.generate_mipmaps?,
-              is_normal: is_norm_comp
+              is_normal: is_norm_comp,
+              dither_mode: options.effective_dither_mode,
+              dither_strength: options.dither_strength,
+              fixed_palette: comp_pal
             )
           end
 
@@ -2068,6 +2124,10 @@ module Strata
         if lp = options.lut_path
           abs_lut = File.expand_path(lp)
           digest.update("lut:#{abs_lut}:#{BuildCache.file_sha256(abs_lut)}\n")
+        end
+        if pal_path = options.palette_path
+          abs_pal = File.expand_path(pal_path)
+          digest.update("palette:#{abs_pal}:#{BuildCache.file_sha256(abs_pal)}\n")
         end
         digest.update("#{extra_sig}\n")
         input_files.sort.each do |path|

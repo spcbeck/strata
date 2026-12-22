@@ -179,3 +179,233 @@ describe Strata::Codec::CubeLut do
     end
   end
 end
+
+describe Strata::Codec::Palette do
+  it "loads .hex, .gpl, .pal, .json, and .png palettes and rejects invalid files" do
+    with_temp_dir do |dir|
+      hex_path = File.join(dir, "test.hex")
+      File.write(hex_path, "# comment line\n// another comment\n#000000\nff0000\n#0f0\n#0000ff80\n#000000\n")
+      hex_pal = Strata::Codec::Palette.load_file(hex_path)
+      hex_pal.size.should eq(4)
+      hex_pal.contains_rgb?(255_u8, 0_u8, 0_u8).should be_true
+      hex_pal.contains_rgb?(0_u8, 255_u8, 0_u8).should be_true
+      hex_pal.contains_rgb?(0_u8, 0_u8, 255_u8).should be_true
+      hex_pal.contains_rgb?(12_u8, 34_u8, 56_u8).should be_false
+
+      gpl_path = File.join(dir, "test.gpl")
+      File.write(gpl_path, "GIMP Palette\nName: Demo\nColumns: 2\n# header comment\n10 20 30\tDark\n240 230 220 Light\n")
+      gpl_pal = Strata::Codec::Palette.load_file(gpl_path)
+      gpl_pal.size.should eq(2)
+      gpl_pal.contains_rgb?(10_u8, 20_u8, 30_u8).should be_true
+
+      jasc_path = File.join(dir, "test.pal")
+      File.write(jasc_path, "JASC-PAL\n0100\n2\n0 0 0\n255 128 0\n")
+      jasc_pal = Strata::Codec::Palette.load_file(jasc_path)
+      jasc_pal.size.should eq(2)
+      jasc_pal.contains_rgb?(255_u8, 128_u8, 0_u8).should be_true
+
+      json_path = File.join(dir, "test.json")
+      File.write(json_path, %(["#112233", "#ddeeff", "#112233"]))
+      json_pal = Strata::Codec::Palette.load_file(json_path)
+      json_pal.size.should eq(2)
+      json_pal.contains_rgb?(0x11_u8, 0x22_u8, 0x33_u8).should be_true
+
+      png_path = File.join(dir, "test.png")
+      pal_img = Luster::Image.new(3, 1, Luster::ColorSpace::SRGB)
+      pal_img.set_pixel(0, 0, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32)
+      pal_img.set_pixel(1, 0, 0.0_f32, 1.0_f32, 0.0_f32, 1.0_f32)
+      pal_img.set_pixel(2, 0, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32) # transparent ignored
+      Luster.write(png_path, pal_img)
+      png_pal = Strata::Codec::Palette.load_file(png_path)
+      png_pal.size.should eq(2)
+
+      bad_path = File.join(dir, "bad.txt")
+      File.write(bad_path, "#000000\n")
+      expect_raises(Strata::ValidationError) { Strata::Codec::Palette.load_file(bad_path) }
+      expect_raises(Strata::ValidationError) { Strata::Codec::Palette.parse_gpl("Not a GPL\n0 0 0\n") }
+      expect_raises(Strata::ValidationError) { Strata::Codec::Palette.parse_jasc_pal("JASC-PAL\n0100\n3\n0 0 0\n") }
+    end
+  end
+
+  it "remaps fixed palettes with none, floyd-steinberg, and bayer dithering while preserving alpha and bleed RGB" do
+    bw = Strata::Codec::Palette.parse_hex("#000000\n#ffffff\n")
+    w = 16
+    h = 8
+    rgba = Bytes.new(w * h * 4, 255_u8)
+    h.times do |y|
+      w.times do |x|
+        off = (y * w + x) * 4
+        if x == 0 && y == 0
+          # Bleed pixel: alpha == 0 with bright red RGB
+          rgba[off] = 255_u8
+          rgba[off + 1] = 10_u8
+          rgba[off + 2] = 20_u8
+          rgba[off + 3] = 0_u8
+        elsif x == 1 && y == 0
+          # Semi-transparent edge pixel
+          rgba[off] = 200_u8
+          rgba[off + 1] = 200_u8
+          rgba[off + 2] = 200_u8
+          rgba[off + 3] = 123_u8
+        else
+          # Smooth mid-gray gradient so dithering differs visibly from nearest
+          val = (96 + ((x * 64) // w)).to_u8
+          rgba[off] = val
+          rgba[off + 1] = val
+          rgba[off + 2] = val
+          rgba[off + 3] = 255_u8
+        end
+      end
+    end
+
+    none_out = Strata::Transforms::Quantize.remap_rgba8_to_palette(rgba, w, h, bw, dither_mode: :none)
+    fs_out = Strata::Transforms::Quantize.remap_rgba8_to_palette(rgba, w, h, bw, dither_mode: :floyd_steinberg)
+    b2_out = Strata::Transforms::Quantize.remap_rgba8_to_palette(rgba, w, h, bw, dither_mode: :bayer2, dither_strength: 1.0)
+    b4_out = Strata::Transforms::Quantize.remap_rgba8_to_palette(rgba, w, h, bw, dither_mode: :bayer4, dither_strength: 1.0)
+    b8_out = Strata::Transforms::Quantize.remap_rgba8_to_palette(rgba, w, h, bw, dither_mode: :bayer8, dither_strength: 1.0)
+
+    [none_out, fs_out, b2_out, b4_out, b8_out].each do |buf|
+      # Bleed RGB preserved on alpha == 0
+      buf[0].should eq(255_u8)
+      buf[1].should eq(10_u8)
+      buf[2].should eq(20_u8)
+      buf[3].should eq(0_u8)
+      # Original alpha preserved on semi-transparent pixel
+      buf[7].should eq(123_u8)
+      # Every visible pixel strictly belongs to palette
+      (w * h).times do |idx|
+        off = idx * 4
+        next if buf[off + 3] == 0_u8
+        bw.contains_rgb?(buf[off], buf[off + 1], buf[off + 2]).should be_true
+      end
+    end
+
+    b4_out.should_not eq(none_out)
+    fs_out.should_not eq(none_out)
+    # Bayer dithering is deterministic
+    b4_repeat = Strata::Transforms::Quantize.remap_rgba8_to_palette(rgba, w, h, bw, dither_mode: :bayer4, dither_strength: 1.0)
+    b4_repeat.should eq(b4_out)
+
+    # Adaptive quantization supports ordered Bayer dithering too.
+    paletted = Strata::Transforms::Quantize.quantize_rgba8_to_paletted(
+      rgba,
+      w,
+      h,
+      max_colors: 2,
+      dither_mode: Strata::Transforms::Quantize::DitherMode::Bayer4,
+      dither_strength: 1.0
+    )
+    paletted.palette.size.should be <= 2
+  end
+
+  it "integrates --palette and --dither across cook, pack, tileset, indexed PNG, WebP, and cache" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "src")
+      Dir.mkdir_p(src_dir)
+      pal_path = File.join(dir, "retro.hex")
+      File.write(pal_path, "#000000\n#ff0000\n#ffffff\n")
+
+      # Gradient sprite + flat normal companion
+      sprite = Luster::Image.new(16, 16, Luster::ColorSpace::SRGB)
+      norm = Luster::Image.new(16, 16, Luster::ColorSpace::Linear)
+      16.times do |y|
+        16.times do |x|
+          t = x.to_f32 / 15.0_f32
+          sprite.set_pixel(x, y, t, t * 0.2_f32, t * 0.2_f32, 1.0_f32)
+          norm.set_pixel(x, y, 0.4_f32, 0.6_f32, 1.0_f32, 1.0_f32)
+        end
+      end
+      sprite_path = File.join(src_dir, "grad.png")
+      Luster.write(sprite_path, sprite)
+      Luster.write(File.join(src_dir, "grad_n.png"), norm)
+
+      # Cook PNG => automatically writes 8-bit indexed PNG (color type 3)
+      png_out = File.join(dir, "cooked", "grad.png")
+      cache_dir = File.join(dir, "cache")
+      stdout = IO::Memory.new
+      stderr = IO::Memory.new
+      code = Strata::CLI.run(
+        ["cook", sprite_path, "-o", png_out, "--palette", pal_path, "--dither", "bayer4", "--cache", cache_dir],
+        stdout: stdout,
+        stderr: stderr
+      )
+      stderr.to_s.should eq("")
+      code.should eq(0)
+      File.read(png_out).to_slice[25].should eq(3_u8)
+
+      # Changing palette invalidates cook cache
+      File.write(pal_path, "#000000\n#00ff00\n#ffffff\n")
+      res_after = Strata::Cooker.cook_file(
+        sprite_path,
+        png_out,
+        Strata::CookOptions.new(palette_path: pal_path, dither_mode: "bayer4", cache_dir: cache_dir)
+      )
+      res_after.cached?.should be_false
+
+      # Rejects combining --palette and --quantize
+      expect_raises(Strata::ValidationError) do
+        Strata::Cooker.cook_file(
+          sprite_path,
+          File.join(dir, "bad.png"),
+          Strata::CookOptions.new(palette_path: pal_path, quantize_colors: 8)
+        )
+      end
+
+      # Cook PNG with >256 unique RGBA (2 palette RGBs x 130 distinct alphas = 260 entries) falls back to RGBA PNG (color type 6)
+      wide_alpha = Luster::Image.new(260, 1, Luster::ColorSpace::SRGB)
+      130.times do |step|
+        a_f = (step + 1).to_f32 / 130.0_f32
+        wide_alpha.set_pixel(step * 2, 0, 1.0_f32, 0.0_f32, 0.0_f32, a_f)
+        wide_alpha.set_pixel(step * 2 + 1, 0, 1.0_f32, 1.0_f32, 1.0_f32, a_f)
+      end
+      wide_in = File.join(dir, "wide_alpha.png")
+      wide_out = File.join(dir, "cooked", "wide_alpha.png")
+      Luster.write(wide_in, wide_alpha)
+      wide_pal = File.join(dir, "two.hex")
+      File.write(wide_pal, "#ff0000\n#ffffff\n")
+      Strata::Cooker.cook_file(
+        wide_in,
+        wide_out,
+        Strata::CookOptions.new(palette_path: wide_pal, dither_mode: "none")
+      )
+      File.read(wide_out).to_slice[25].should eq(6_u8)
+
+      # WebP output works with --palette
+      webp_out = File.join(dir, "cooked", "grad.webp")
+      stderr.clear
+      code = Strata::CLI.run(
+        ["cook", sprite_path, "-o", webp_out, "--format", "webp", "--lossless", "--palette", pal_path, "--dither", "none"],
+        stdout: stdout,
+        stderr: stderr
+      )
+      stderr.to_s.should eq("")
+      code.should eq(0)
+      File.file?(webp_out).should be_true
+
+      # Packer indexes diffuse page and skips normal companion
+      pack_out = File.join(dir, "packed")
+      stderr.clear
+      code = Strata::CLI.run(
+        ["pack", src_dir, "-o", pack_out, "--name", "retro", "--companion-suffix", "_n", "--palette", pal_path, "--dither", "bayer4"],
+        stdout: stdout,
+        stderr: stderr
+      )
+      stderr.to_s.should eq("")
+      code.should eq(0)
+      File.read(File.join(pack_out, "retro_0.png")).to_slice[25].should eq(3_u8)
+      File.read(File.join(pack_out, "retro_0_n.png")).to_slice[25].should_not eq(3_u8)
+
+      # Tileset CLI wires --palette and --dither
+      ts_out = File.join(dir, "tiles")
+      stderr.clear
+      code = Strata::CLI.run(
+        ["tileset", sprite_path, "-o", ts_out, "--tile-width", "8", "--tile-height", "8", "--palette", pal_path, "--dither", "bayer2"],
+        stdout: stdout,
+        stderr: stderr
+      )
+      stderr.to_s.should eq("")
+      code.should eq(0)
+      File.read(File.join(ts_out, "grad.png")).to_slice[25].should eq(3_u8)
+    end
+  end
+end

@@ -121,7 +121,10 @@ module Strata
         opts.on("--mipmaps", "Generate mipmap chain for KTX2/DDS GPU containers") { opts_cfg.generate_mipmaps = true }
         opts.on("--strip-opaque-alpha", "Write 24-bit RGB PNG/WebP when all pixels have alpha == 255") { opts_cfg.strip_opaque_alpha = true }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
-        opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
+        opts.on("--palette PATH", "Remap RGB to fixed palette file (.hex, .gpl, .pal, .json, .png)") { |v| opts_cfg.palette_path = v }
+        opts.on("--dither MODE", "Dither mode: none, floyd-steinberg, bayer2, bayer4, or bayer8") { |v| opts_cfg.dither_mode = v }
+        opts.on("--dither-strength VAL", "Ordered Bayer dither strength >= 0 (default: 1.0)") { |v| opts_cfg.dither_strength = v.to_f64 }
+        opts.on("--no-dither", "Disable dithering (alias for --dither none)") { opts_cfg.dither = false }
         opts.on("--max-size PX", "Maximum width/height") { |v| opts_cfg.max_size = v.to_i32 }
         opts.on("--width PX", "Target width") { |v| opts_cfg.width = v.to_i32 }
         opts.on("--height PX", "Target height") { |v| opts_cfg.height = v.to_i32 }
@@ -287,7 +290,10 @@ module Strata
         opts.on("--emit-caster-mask", "Emit <name>_<page>_mask.png R8 shadow-caster mask per page") { opts_cfg.emit_caster_mask = true }
         opts.on("--caster-alpha-threshold N", "UInt8 alpha threshold [0..255] for caster mask (default: 200)") { |v| opts_cfg.caster_alpha_threshold = parse_u8_flag("--caster-alpha-threshold", v) }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
-        opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
+        opts.on("--palette PATH", "Remap RGB to fixed palette file (.hex, .gpl, .pal, .json, .png)") { |v| opts_cfg.palette_path = v }
+        opts.on("--dither MODE", "Dither mode: none, floyd-steinberg, bayer2, bayer4, or bayer8") { |v| opts_cfg.dither_mode = v }
+        opts.on("--dither-strength VAL", "Ordered Bayer dither strength >= 0 (default: 1.0)") { |v| opts_cfg.dither_strength = v.to_f64 }
+        opts.on("--no-dither", "Disable dithering (alias for --dither none)") { opts_cfg.dither = false }
         opts.on("--lut PATH", "Apply Adobe .cube 3D LUT color grade to diffuse pages") { |v| opts_cfg.lut_path = v }
         opts.on("--lut-strength VAL", "LUT blend strength [0..1] (default: 1.0)") { |v| opts_cfg.lut_strength = v.to_f64 }
         opts.on("--lut-space MODE", "LUT color space: srgb or linear (default: srgb)") { |v| opts_cfg.lut_space = v }
@@ -493,7 +499,10 @@ module Strata
         opts.on("--ktx2-mode MODE", "BasisU KTX2 compression mode: auto, uastc, or etc1s") { |v| opts_cfg.ktx2_mode = Luster::Ktx2Mode.parse(v) }
         opts.on("--mipmaps", "Generate mipmap chain for KTX2/DDS GPU containers") { opts_cfg.generate_mipmaps = true }
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
-        opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
+        opts.on("--palette PATH", "Remap RGB to fixed palette file (.hex, .gpl, .pal, .json, .png)") { |v| opts_cfg.palette_path = v }
+        opts.on("--dither MODE", "Dither mode: none, floyd-steinberg, bayer2, bayer4, or bayer8") { |v| opts_cfg.dither_mode = v }
+        opts.on("--dither-strength VAL", "Ordered Bayer dither strength >= 0 (default: 1.0)") { |v| opts_cfg.dither_strength = v.to_f64 }
+        opts.on("--no-dither", "Disable dithering (alias for --dither none)") { opts_cfg.dither = false }
         opts.on("--lut PATH", "Apply Adobe .cube 3D LUT color grade to tiles") { |v| opts_cfg.lut_path = v }
         opts.on("--lut-strength VAL", "LUT blend strength [0..1] (default: 1.0)") { |v| opts_cfg.lut_strength = v.to_f64 }
         opts.on("--lut-space MODE", "LUT color space: srgb or linear (default: srgb)") { |v| opts_cfg.lut_space = v }

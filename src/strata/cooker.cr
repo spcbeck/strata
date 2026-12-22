@@ -6,6 +6,7 @@ require "./cache"
 require "./util"
 require "./codec/aseprite"
 require "./codec/cube_lut"
+require "./codec/palette"
 require "./parallel"
 require "./transforms/trim"
 require "./transforms/resize"
@@ -46,6 +47,9 @@ module Strata
     property? shadow_expand : Bool
     property quantize_colors : Int32?
     property? dither : Bool
+    property dither_mode : Transforms::Quantize::DitherMode
+    property dither_strength : Float64
+    property palette_path : String?
     property? lossless : Bool
     property overlay_path : String?
     property overlay_fit : Transforms::LookDev::OverlayFit
@@ -98,6 +102,9 @@ module Strata
       @shadow_expand : Bool = true,
       @quantize_colors : Int32? = nil,
       @dither : Bool = true,
+      dither_mode : (Transforms::Quantize::DitherMode | String)? = nil,
+      @dither_strength : Float64 = 1.0,
+      @palette_path : String? = nil,
       @lossless : Bool = false,
       @overlay_path : String? = nil,
       overlay_fit : Transforms::LookDev::OverlayFit | String = Transforms::LookDev::OverlayFit::Stretch,
@@ -128,6 +135,38 @@ module Strata
                        else                                               parse_normal_filter(normal_filter)
                        end
       @lut_space = lut_space.is_a?(Codec::CubeLut::ColorSpace) ? lut_space : Codec::CubeLut::ColorSpace.parse(lut_space)
+      @dither_mode = case dither_mode
+                     when Transforms::Quantize::DitherMode
+                       @dither = !dither_mode.none?
+                       dither_mode
+                     when String
+                       parsed = Transforms::Quantize::DitherMode.parse(dither_mode)
+                       @dither = !parsed.none?
+                       parsed
+                     else
+                       @dither ? Transforms::Quantize::DitherMode::FloydSteinberg : Transforms::Quantize::DitherMode::None
+                     end
+    end
+
+    def dither=(value : Bool) : Bool
+      @dither = value
+      if !value
+        @dither_mode = Transforms::Quantize::DitherMode::None
+      elsif @dither_mode.none?
+        @dither_mode = Transforms::Quantize::DitherMode::FloydSteinberg
+      end
+      value
+    end
+
+    def dither_mode=(value : Transforms::Quantize::DitherMode | String) : Transforms::Quantize::DitherMode
+      parsed = value.is_a?(Transforms::Quantize::DitherMode) ? value : Transforms::Quantize::DitherMode.parse(value)
+      @dither_mode = parsed
+      @dither = !parsed.none?
+      parsed
+    end
+
+    def effective_dither_mode : Transforms::Quantize::DitherMode
+      @dither ? @dither_mode : Transforms::Quantize::DitherMode::None
     end
 
     def lut_space=(value : String) : Codec::CubeLut::ColorSpace
@@ -217,6 +256,8 @@ module Strata
         @shadow_expand,
         @quantize_colors,
         @dither,
+        @dither_mode.label,
+        @dither_strength,
         @lossless,
         @strip_opaque_alpha,
         @png_level.label,
@@ -508,11 +549,17 @@ module Strata
       overlay_hash : String? = nil,
       preloaded_lut : Codec::CubeLut::Data? = nil,
       lut_hash : String? = nil,
+      preloaded_palette : Codec::Palette? = nil,
+      palette_hash : String? = nil,
     ) : CookResult
       Strata.validate_output_format!(options.format)
       if options.emit_normal? && options.normal_only?
         raise ValidationError.new("Cannot combine --emit-normal with --normal-only")
       end
+      if options.palette_path && options.quantize_colors
+        raise ValidationError.new("Cannot combine --palette with --quantize")
+      end
+      Transforms::Quantize.validate_dither_strength!(options.dither_strength)
       raise ValidationError.new("Input sprite not found: #{input_path}") unless File.file?(input_path)
       if preloaded_overlay.nil? && (ov_path = options.overlay_path)
         raise ValidationError.new("Overlay image not found: #{ov_path}") unless File.file?(ov_path)
@@ -523,15 +570,22 @@ module Strata
           raise ValidationError.new("LUT .cube file not found: '#{lp}'") unless File.file?(lp)
         end
       end
+      resolved_palette = if pal = preloaded_palette
+                           pal
+                         elsif pal_path = options.palette_path
+                           Codec::Palette.load_file(pal_path)
+                         end
 
       cache_dir = options.cache_dir
       ov_hash = ""
       resolved_lut_hash = ""
+      resolved_pal_hash = ""
       if cache_dir
         ov_hash = overlay_hash || ((ov_path = options.overlay_path) ? BuildCache.file_sha256(ov_path) : "")
         resolved_lut_hash = lut_hash || ((lp = options.lut_path) ? BuildCache.file_sha256(lp) : "")
+        resolved_pal_hash = palette_hash || ((pal_path = options.palette_path) ? BuildCache.file_sha256(pal_path) : "")
         input_hash = BuildCache.file_sha256(input_path)
-        sig = compute_cook_signature(input_hash, ov_hash, resolved_lut_hash, options, frame, only_layers, exclude_layers, include_hidden)
+        sig = compute_cook_signature(input_hash, ov_hash, resolved_lut_hash, resolved_pal_hash, options, frame, only_layers, exclude_layers, include_hidden)
         if entry = BuildCache.lookup_cook(cache_dir, output_path, sig)
           return CookResult.new(
             input_path: input_path,
@@ -600,7 +654,10 @@ module Strata
           png_level: options.png_level,
           png_auto_palette: options.png_auto_palette?,
           ktx2_mode: options.ktx2_mode,
-          generate_mipmaps: options.generate_mipmaps?
+          generate_mipmaps: options.generate_mipmaps?,
+          dither_mode: options.effective_dither_mode,
+          dither_strength: options.dither_strength,
+          fixed_palette: resolved_palette
         )
         if options.emit_normal? && (n_img = normal_img)
           ext = File.extname(output_path)
@@ -639,7 +696,7 @@ module Strata
         n_abs = normal_out_path.try { |norm_path| File.expand_path(norm_path) }
         n_hash = n_abs.try { |norm_path| BuildCache.file_sha256(norm_path) }
         post_sig = if File.expand_path(input_path) == File.expand_path(output_path)
-                     compute_cook_signature(out_hash, ov_hash, resolved_lut_hash, options, frame, only_layers, exclude_layers, include_hidden)
+                     compute_cook_signature(out_hash, ov_hash, resolved_lut_hash, resolved_pal_hash, options, frame, only_layers, exclude_layers, include_hidden)
                    end
         BuildCache.store_cook(
           cache_dir,
@@ -705,6 +762,17 @@ module Strata
         lut_hash = BuildCache.file_sha256(lp) if options.cache_dir
       end
 
+      if options.palette_path && options.quantize_colors
+        raise ValidationError.new("Cannot combine --palette with --quantize")
+      end
+      Transforms::Quantize.validate_dither_strength!(options.dither_strength)
+      palette_data : Codec::Palette? = nil
+      palette_hash : String? = nil
+      if pal_path = options.palette_path
+        palette_data = Codec::Palette.load_file(pal_path)
+        palette_hash = BuildCache.file_sha256(pal_path) if options.cache_dir
+      end
+
       exts = in_place ? RASTER_IMAGE_EXTS : IMAGE_EXTS
       files = [] of String
       Util.collect_files(source_dir, exts, recursive, files)
@@ -750,7 +818,9 @@ module Strata
             preloaded_overlay: overlay_img,
             overlay_hash: ov_hash,
             preloaded_lut: lut_data,
-            lut_hash: lut_hash
+            lut_hash: lut_hash,
+            preloaded_palette: palette_data,
+            palette_hash: palette_hash
           )
         else
           rel = Path[File.expand_path(input_path)].relative_to(src_abs).to_s.tr("\\", "/")
@@ -765,7 +835,9 @@ module Strata
             preloaded_overlay: overlay_img,
             overlay_hash: ov_hash,
             preloaded_lut: lut_data,
-            lut_hash: lut_hash
+            lut_hash: lut_hash,
+            preloaded_palette: palette_data,
+            palette_hash: palette_hash
           )
         end
       end
@@ -775,6 +847,7 @@ module Strata
       input_hash : String,
       overlay_hash : String,
       lut_hash : String,
+      palette_hash : String,
       options : CookOptions,
       frame : Int32,
       only_layers : Array(String)?,
@@ -786,6 +859,7 @@ module Strata
       digest.update("#{input_hash}\n")
       digest.update("#{overlay_hash}\n")
       digest.update("#{lut_hash}\n")
+      digest.update("#{palette_hash}\n")
       digest.update("#{options.options_signature}\n")
       digest.update("#{frame}|#{only_layers.try(&.join(','))}|#{exclude_layers.try(&.join(','))}|#{include_hidden}\n")
       digest.final.hexstring

@@ -37,15 +37,31 @@ module Strata
       ktx2_mode : Luster::Ktx2Mode? = nil,
       generate_mipmaps : Bool = false,
       is_normal : Bool = false,
+      dither_mode : Transforms::Quantize::DitherMode? = nil,
+      dither_strength : Float64 = 1.0,
+      fixed_palette : Codec::Palette? = nil,
     ) : Nil
+      if fixed_palette && quantize_colors && !is_normal
+        raise ValidationError.new("Cannot combine --palette with --quantize")
+      end
       dir = File.dirname(path)
       Strata.mkdir_p(dir) unless dir.empty? || dir == "."
       tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
       begin
         encoded_image = (strip_opaque_alpha && opaque_alpha?(image)) ? normalize_opaque_alpha(image) : image
+        if (pal = fixed_palette) && !is_normal
+          eff_mode = dither_mode || (dither ? Transforms::Quantize::DitherMode::FloydSteinberg : Transforms::Quantize::DitherMode::None)
+          encoded_image = Transforms::Quantize.remap_image_to_palette(
+            encoded_image,
+            pal,
+            dither_mode: eff_mode,
+            dither_strength: dither_strength
+          )
+        end
         if format.png?
           nrgba = Luster::Codec::CrImageAdapter.to_nrgba(encoded_image)
-          write_png_nrgba_file(tmp, nrgba, quantize_colors, dither, png_level, png_auto_palette)
+          auto_idx = png_auto_palette || (!fixed_palette.nil? && !is_normal)
+          write_png_nrgba_file(tmp, nrgba, quantize_colors, dither, png_level, auto_idx, dither_mode, dither_strength)
         elsif format.gpu_container?
           write_gpu_container_file(tmp, encoded_image, format, quality, lossless, ktx2_mode, generate_mipmaps, is_normal)
         else
@@ -73,23 +89,44 @@ module Strata
       ktx2_mode : Luster::Ktx2Mode? = nil,
       generate_mipmaps : Bool = false,
       is_normal : Bool = false,
+      dither_mode : Transforms::Quantize::DitherMode? = nil,
+      dither_strength : Float64 = 1.0,
+      fixed_palette : Codec::Palette? = nil,
     ) : Nil
+      if fixed_palette && quantize_colors && !is_normal
+        raise ValidationError.new("Cannot combine --palette with --quantize")
+      end
       dir = File.dirname(path)
       Strata.mkdir_p(dir) unless dir.empty? || dir == "."
       tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
       begin
+        work_nrgba = if (pal = fixed_palette) && !is_normal
+                       eff_mode = dither_mode || (dither ? Transforms::Quantize::DitherMode::FloydSteinberg : Transforms::Quantize::DitherMode::None)
+                       remapped = Transforms::Quantize.remap_rgba8_to_palette(
+                         nrgba.pix,
+                         nrgba.bounds.width,
+                         nrgba.bounds.height,
+                         pal,
+                         dither_mode: eff_mode,
+                         dither_strength: dither_strength
+                       )
+                       CrImage::NRGBA.new(remapped, nrgba.stride, nrgba.bounds)
+                     else
+                       nrgba
+                     end
         if format.png?
-          write_png_nrgba_file(tmp, nrgba, quantize_colors, dither, png_level, png_auto_palette)
+          auto_idx = png_auto_palette || (!fixed_palette.nil? && !is_normal)
+          write_png_nrgba_file(tmp, work_nrgba, quantize_colors, dither, png_level, auto_idx, dither_mode, dither_strength)
         elsif format.jpeg?
-          File.open(tmp, "wb") { |file| CrImage::JPEG.write(file, nrgba, quality.clamp(1, 100)) }
+          File.open(tmp, "wb") { |file| CrImage::JPEG.write(file, work_nrgba, quality.clamp(1, 100)) }
         elsif format.web_p? && (lossless || quality >= 100)
-          File.open(tmp, "wb") { |file| CrImage::WEBP.write(file, nrgba, CrImage::WEBP::Options.new(quality: 100)) }
+          File.open(tmp, "wb") { |file| CrImage::WEBP.write(file, work_nrgba, CrImage::WEBP::Options.new(quality: 100)) }
         elsif format.gpu_container?
           cs = is_normal ? Luster::ColorSpace::Linear : Luster::ColorSpace::SRGB
-          encoded_image = Luster::Codec::CrImageAdapter.from_crimage(nrgba, cs)
+          encoded_image = Luster::Codec::CrImageAdapter.from_crimage(work_nrgba, cs)
           write_gpu_container_file(tmp, encoded_image, format, quality, lossless, ktx2_mode, generate_mipmaps, is_normal)
         else
-          encoded_image = Luster::Codec::CrImageAdapter.from_crimage(nrgba, Luster::ColorSpace::SRGB)
+          encoded_image = Luster::Codec::CrImageAdapter.from_crimage(work_nrgba, Luster::ColorSpace::SRGB)
           effective_quality = (format.web_p? && lossless) ? 100 : quality
           webp_lossless : Bool? = lossless ? true : nil
           Luster.write(tmp, encoded_image, format: format, quality: effective_quality, lossless: webp_lossless)
@@ -108,6 +145,8 @@ module Strata
       dither : Bool,
       png_level : PngCompressionLevel,
       png_auto_palette : Bool,
+      dither_mode : Transforms::Quantize::DitherMode? = nil,
+      dither_strength : Float64 = 1.0,
     ) : Nil
       w = nrgba.bounds.width
       h = nrgba.bounds.height
@@ -120,7 +159,9 @@ module Strata
             h,
             max_colors: colors,
             dither: dither,
-            png_level: png_level
+            png_level: png_level,
+            dither_mode: dither_mode,
+            dither_strength: dither_strength
           )
         end
       elsif png_auto_palette && (pal = Transforms::Quantize.try_exact_paletted_rgba8(nrgba.pix, w, h))

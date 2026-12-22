@@ -4,6 +4,7 @@ require "../geometry"
 require "../util"
 require "../codec/aseprite"
 require "../codec/cube_lut"
+require "../codec/palette"
 require "../parallel"
 require "../transforms/resize"
 require "../transforms/blit"
@@ -37,6 +38,9 @@ module Strata
       property jobs : Int32
       property quantize_colors : Int32?
       property? dither : Bool
+      property dither_mode : Transforms::Quantize::DitherMode
+      property dither_strength : Float64
+      property palette_path : String?
       property? lossless : Bool
       property png_level : PngCompressionLevel
       property? png_auto_palette : Bool
@@ -71,6 +75,9 @@ module Strata
         @jobs : Int32 = Parallel.default_jobs,
         @quantize_colors : Int32? = nil,
         @dither : Bool = true,
+        dither_mode : (Transforms::Quantize::DitherMode | String)? = nil,
+        @dither_strength : Float64 = 1.0,
+        @palette_path : String? = nil,
         @lossless : Bool = false,
         png_level : PngCompressionLevel | String = PngCompressionLevel::Default,
         @png_auto_palette : Bool = false,
@@ -83,6 +90,38 @@ module Strata
         @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
         @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
         @lut_space = lut_space.is_a?(Codec::CubeLut::ColorSpace) ? lut_space : Codec::CubeLut::ColorSpace.parse(lut_space)
+        @dither_mode = case dither_mode
+                       when Transforms::Quantize::DitherMode
+                         @dither = !dither_mode.none?
+                         dither_mode
+                       when String
+                         parsed = Transforms::Quantize::DitherMode.parse(dither_mode)
+                         @dither = !parsed.none?
+                         parsed
+                       else
+                         @dither ? Transforms::Quantize::DitherMode::FloydSteinberg : Transforms::Quantize::DitherMode::None
+                       end
+      end
+
+      def dither=(value : Bool) : Bool
+        @dither = value
+        if !value
+          @dither_mode = Transforms::Quantize::DitherMode::None
+        elsif @dither_mode.none?
+          @dither_mode = Transforms::Quantize::DitherMode::FloydSteinberg
+        end
+        value
+      end
+
+      def dither_mode=(value : Transforms::Quantize::DitherMode | String) : Transforms::Quantize::DitherMode
+        parsed = value.is_a?(Transforms::Quantize::DitherMode) ? value : Transforms::Quantize::DitherMode.parse(value)
+        @dither_mode = parsed
+        @dither = !parsed.none?
+        parsed
+      end
+
+      def effective_dither_mode : Transforms::Quantize::DitherMode
+        @dither ? @dither_mode : Transforms::Quantize::DitherMode::None
       end
 
       def lut_space=(value : String) : Codec::CubeLut::ColorSpace
@@ -448,6 +487,12 @@ module Strata
         end
         entries.sort_by! { |entry| {entry.row, entry.col, entry.name} }
 
+        if options.palette_path && options.quantize_colors
+          raise ValidationError.new("Cannot combine --palette with --quantize")
+        end
+        Transforms::Quantize.validate_dither_strength!(options.dither_strength)
+        fixed_palette = options.palette_path.try { |pal_path| Codec::Palette.load_file(pal_path) }
+
         image_path = File.expand_path(File.join(out_dir_abs, "#{options.name}#{options.format.extension}"))
         Util.write_image_atomic(
           image_path,
@@ -460,7 +505,10 @@ module Strata
           png_level: options.png_level,
           png_auto_palette: options.png_auto_palette?,
           ktx2_mode: options.ktx2_mode,
-          generate_mipmaps: options.generate_mipmaps?
+          generate_mipmaps: options.generate_mipmaps?,
+          dither_mode: options.effective_dither_mode,
+          dither_strength: options.dither_strength,
+          fixed_palette: fixed_palette
         )
         emitted_abs = [image_path]
 
