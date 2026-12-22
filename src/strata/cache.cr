@@ -18,6 +18,10 @@ module Strata
       getter output_hash : String
       getter metrics : SpriteMetrics
       getter? alpha_stripped : Bool = false
+      @[JSON::Field(emit_null: false)]
+      getter normal_output_path : String? = nil
+      @[JSON::Field(emit_null: false)]
+      getter normal_output_hash : String? = nil
 
       def initialize(
         @signature : String,
@@ -26,6 +30,8 @@ module Strata
         @metrics : SpriteMetrics,
         @post_signature : String? = nil,
         @alpha_stripped : Bool = false,
+        @normal_output_path : String? = nil,
+        @normal_output_hash : String? = nil,
         @version : Int32 = CACHE_SCHEMA_VERSION,
       )
       end
@@ -70,6 +76,10 @@ module Strata
       return unless sig_matches
       return unless File.file?(abs_out)
       return unless file_sha256(abs_out) == entry.output_hash
+      if npath = entry.normal_output_path
+        return unless File.file?(npath)
+        return unless file_sha256(npath) == entry.normal_output_hash
+      end
 
       entry
     rescue JSON::ParseException | File::Error | Error

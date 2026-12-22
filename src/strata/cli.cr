@@ -156,6 +156,12 @@ module Strata
         opts.on("--pot-mode MODE", "POT mode: stretch, pad, or pad_top_left") { |v| opts_cfg.pot_mode = Transforms::Resize::PotMode.parse(v) }
         opts.on("--margin PX", "Add transparent outer margin in pixels") { |v| opts_cfg.margin = v.to_i32 }
         opts.on("--premultiply-alpha", "Premultiply RGB channels by alpha") { opts_cfg.premultiply_alpha = true }
+        opts.on("--emit-normal", "Emit sibling <stem>_n.<ext> 2D bevel/height-to-normal map") { opts_cfg.emit_normal = true }
+        opts.on("--normal-only", "Write only the generated 2D bevel/height-to-normal map to -o") { opts_cfg.normal_only = true }
+        opts.on("--normal-strength VAL", "Normal map gradient strength >= 0 (default: 2.0)") { |v| opts_cfg.normal_strength = v.to_f32 }
+        opts.on("--normal-bevel-width PX", "Alpha silhouette bevel width in pixels >= 0 (default: 4.0)") { |v| opts_cfg.normal_bevel_width = v.to_f64 }
+        opts.on("--normal-luma-weight VAL", "Blend weight [0..1] for luminance relief (default: 0.25)") { |v| opts_cfg.normal_luma_weight = v.to_f32 }
+        opts.on("--normal-filter NAME", "Height-to-normal filter: sobel or scharr (default: sobel)") { |v| opts_cfg.normal_filter = v }
         opts.on("--frame N", "0-based frame index for .ase/.aseprite inputs (default: 0)") { |v| frame = v.to_i32 }
         opts.on("--layer NAME", "Only composite matching .aseprite layer/group (repeatable)") { |v| only_layers << v }
         opts.on("--exclude-layer NAME", "Exclude matching .aseprite layer/group (repeatable)") { |v| exclude_layers << v }
@@ -280,6 +286,11 @@ module Strata
         opts.on("--quantize N", "Quantize PNG output to <= N palette colors [2..256]") { |v| opts_cfg.quantize_colors = v.to_i32 }
         opts.on("--no-dither", "Disable Floyd-Steinberg dithering when quantizing PNG") { opts_cfg.dither = false }
         opts.on("--companion-suffix SUFFIX", "Companion map suffix to co-pack (e.g. _n, _s; repeatable)") { |v| companion_suffixes << v }
+        opts.on("--auto-normal", "Synthesize 2D bevel/height-to-normal companions for sprites missing one") { opts_cfg.auto_normal = true }
+        opts.on("--normal-strength VAL", "Normal map gradient strength >= 0 (default: 2.0)") { |v| opts_cfg.normal_strength = v.to_f32 }
+        opts.on("--normal-bevel-width PX", "Alpha silhouette bevel width in pixels >= 0 (default: 4.0)") { |v| opts_cfg.normal_bevel_width = v.to_f64 }
+        opts.on("--normal-luma-weight VAL", "Blend weight [0..1] for luminance relief (default: 0.25)") { |v| opts_cfg.normal_luma_weight = v.to_f32 }
+        opts.on("--normal-filter NAME", "Height-to-normal filter: sobel or scharr (default: sobel)") { |v| opts_cfg.normal_filter = v }
         opts.on("--res-root PATH", "Godot 4 res:// root for .tres emission") { |v| opts_cfg.res_root = v }
         opts.on("--godot-atlas", "Emit per-sprite Godot 4 AtlasTexture .tres") { opts_cfg.emit_godot_atlas = true }
         opts.on("--godot-frames", "Emit Godot 4 SpriteFrames .tres") { opts_cfg.emit_godot_sprite_frames = true }

@@ -8,6 +8,7 @@ require "../codec/aseprite"
 require "../parallel"
 require "../transforms/trim"
 require "../transforms/resize"
+require "../transforms/bevel_normal"
 require "../transforms/blit"
 require "../transforms/slice"
 require "../transforms/polygon"
@@ -66,6 +67,11 @@ module Strata
       property? png_auto_palette : Bool
       property ktx2_mode : Luster::Ktx2Mode?
       property? generate_mipmaps : Bool
+      property? auto_normal : Bool
+      property normal_strength : Float32
+      property normal_bevel_width : Float64
+      property normal_luma_weight : Float32
+      property normal_filter : Luster::Transforms::Normal::HeightFilter
 
       def initialize(
         @output_dir : String = ".",
@@ -116,10 +122,39 @@ module Strata
         @png_auto_palette : Bool = false,
         ktx2_mode : (Luster::Ktx2Mode | String)? = nil,
         @generate_mipmaps : Bool = false,
+        @auto_normal : Bool = false,
+        @normal_strength : Float32 = 2.0_f32,
+        @normal_bevel_width : Float64 = 4.0,
+        @normal_luma_weight : Float32 = 0.25_f32,
+        normal_filter : Luster::Transforms::Normal::HeightFilter | String = Luster::Transforms::Normal::HeightFilter::Sobel,
       )
         @heuristic = heuristic.is_a?(Heuristic) ? heuristic : Heuristic.parse(heuristic)
         @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
         @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
+        @normal_filter = case normal_filter
+                         when Luster::Transforms::Normal::HeightFilter then normal_filter
+                         else                                               parse_normal_filter(normal_filter)
+                         end
+      end
+
+      def normal_filter=(value : String) : Luster::Transforms::Normal::HeightFilter
+        @normal_filter = parse_normal_filter(value)
+      end
+
+      def bevel_normal_options : Transforms::BevelNormal::Options
+        Transforms::BevelNormal::Options.new(
+          strength: @normal_strength,
+          bevel_width: @normal_bevel_width,
+          luma_weight: @normal_luma_weight,
+          filter: @normal_filter,
+          alpha_threshold: @alpha_threshold
+        )
+      end
+
+      private def parse_normal_filter(raw : String) : Luster::Transforms::Normal::HeightFilter
+        Luster::Transforms::Normal::HeightFilter.parse(raw)
+      rescue ex : Luster::Error
+        raise ValidationError.new(ex.message || "Unsupported height filter '#{raw}'")
       end
 
       def heuristic=(value : String) : Heuristic
@@ -211,6 +246,11 @@ module Strata
           @png_auto_palette,
           @ktx2_mode.try(&.label),
           @generate_mipmaps,
+          @auto_normal,
+          @normal_strength,
+          @normal_bevel_width,
+          @normal_luma_weight,
+          @normal_filter.label,
         ].join("|")
       end
     end
@@ -423,7 +463,10 @@ module Strata
         base_files = [] of {String, String}
         comp_paths_by_base = Hash(String, Array({String, String})).new { |hash, key| hash[key] = [] of {String, String} }
         present_comp_suffixes = Set(String).new
-        suffixes = (options.companion_suffixes || [] of String).reject(&.empty?).uniq!.sort_by! { |suf| -suf.size }
+        auto_norm_suf = resolve_auto_normal_suffix(options)
+        raw_suffixes = (options.companion_suffixes || [] of String).dup
+        raw_suffixes << auto_norm_suf if auto_norm_suf
+        suffixes = raw_suffixes.reject(&.empty?).uniq!.sort_by! { |suf| -suf.size }
 
         if suffixes.empty?
           base_files = file_stems
@@ -454,6 +497,7 @@ module Strata
 
         raise PackError.new("No sprite images found in '#{root_dir}'") if base_files.empty?
 
+        present_comp_suffixes << auto_norm_suf if auto_norm_suf
         ordered_suffixes = compute_ordered_suffixes(present_comp_suffixes, options.companion_suffixes)
         namespace_ase_tags = base_files.size > 1
 
@@ -759,10 +803,14 @@ module Strata
         end
 
         ordered_suffixes = [] of String
+        present_suffixes = Set(String).new
         if initial_comp_map = companions
-          present_suffixes = initial_comp_map.values.flat_map(&.keys).to_set
-          ordered_suffixes = compute_ordered_suffixes(present_suffixes, options.companion_suffixes)
+          initial_comp_map.each_value { |cmap| cmap.each_key { |suf| present_suffixes << suf } }
         end
+        if auto_norm_suf = resolve_auto_normal_suffix(options)
+          present_suffixes << auto_norm_suf
+        end
+        ordered_suffixes = compute_ordered_suffixes(present_suffixes, options.companion_suffixes) unless present_suffixes.empty?
 
         prepared = Parallel.map(inputs, jobs: options.jobs) do |(name, img)|
           raw_comps : Hash(String, Rgba8Image)? = nil
@@ -790,6 +838,16 @@ module Strata
         if options.allow_rotation? && (options.emit_godot_atlas? || options.emit_godot_sprite_frames? || has_nine_slice || options.emit_godot_polygon_mesh? || options.emit_godot_canvas_texture?)
           raise ValidationError.new("allow_rotation is not supported when emitting Godot 4 AtlasTexture, SpriteFrames, StyleBoxTexture, CanvasTexture, or Polygon2D resources")
         end
+        options.bevel_normal_options.validate! if options.auto_normal?
+      end
+
+      private def self.resolve_auto_normal_suffix(options : PackOptions) : String?
+        return unless options.auto_normal?
+        if req = options.companion_suffixes
+          existing = req.find { |suf| NORMAL_SUFFIX_REGEX.matches?(suf) }
+          return existing if existing
+        end
+        "_n"
       end
 
       private def self.compute_ordered_suffixes(
@@ -824,6 +882,17 @@ module Strata
           end
         end
 
+        effective_comps = raw_companions
+        if auto_norm_suf = resolve_auto_normal_suffix(options)
+          has_norm = effective_comps.try(&.has_key?(auto_norm_suf)) == true
+          unless has_norm
+            generated = Transforms::BevelNormal.generate_rgba8(img, options.bevel_normal_options)
+            cmap = effective_comps ? effective_comps.dup : ({} of String => Rgba8Image)
+            cmap[auto_norm_suf] = generated
+            effective_comps = cmap
+          end
+        end
+
         anchor_metrics = if options.emit_anchor_metrics?
                            img.compute_anchor_metrics(
                              alpha_threshold: options.anchor_alpha_threshold,
@@ -838,7 +907,7 @@ module Strata
                               end
 
         cropped_companions : Hash(String, Rgba8Image)? = nil
-        if sprite_comps = raw_companions
+        if sprite_comps = effective_comps
           unless sprite_comps.empty?
             cmap = {} of String => Rgba8Image
             sprite_comps.each do |suf, comp_src|
@@ -1206,6 +1275,9 @@ module Strata
           page_companions[page_idx].each do |(suf, _comp_name, comp_path)|
             comp_canvas = CrImage.nrgba(page.width, page.height)
             is_norm_comp = NORMAL_SUFFIX_REGEX.matches?(suf)
+            if is_norm_comp
+              fill_neutral_normal_rgba8(comp_canvas.pix)
+            end
             page.placements.each do |placed|
               next unless comp_src = placed.sprite.companions.try(&.[suf]?)
               Transforms::Blit.blit_with_extrude_rgba8(
@@ -1946,6 +2018,18 @@ module Strata
           )
         )
         result
+      end
+
+      private def self.fill_neutral_normal_rgba8(pix : Bytes) : Nil
+        off = 0
+        len = pix.size
+        while off + 3 < len
+          pix[off] = Transforms::BevelNormal::NEUTRAL_R
+          pix[off + 1] = Transforms::BevelNormal::NEUTRAL_G
+          pix[off + 2] = Transforms::BevelNormal::NEUTRAL_B
+          pix[off + 3] = Transforms::BevelNormal::NEUTRAL_A
+          off += 4
+        end
       end
 
       private def self.compute_pack_signature(

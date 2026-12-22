@@ -9,6 +9,7 @@ require "./parallel"
 require "./transforms/trim"
 require "./transforms/resize"
 require "./transforms/lookdev"
+require "./transforms/bevel_normal"
 
 module Strata
   struct CookOptions
@@ -53,6 +54,12 @@ module Strata
     property? png_auto_palette : Bool
     property ktx2_mode : Luster::Ktx2Mode?
     property? generate_mipmaps : Bool
+    property? emit_normal : Bool
+    property? normal_only : Bool
+    property normal_strength : Float32
+    property normal_bevel_width : Float64
+    property normal_luma_weight : Float32
+    property normal_filter : Luster::Transforms::Normal::HeightFilter
 
     def initialize(
       @format : Luster::Format = Luster::Format::PNG,
@@ -96,6 +103,12 @@ module Strata
       @png_auto_palette : Bool = false,
       ktx2_mode : (Luster::Ktx2Mode | String)? = nil,
       @generate_mipmaps : Bool = false,
+      @emit_normal : Bool = false,
+      @normal_only : Bool = false,
+      @normal_strength : Float32 = 2.0_f32,
+      @normal_bevel_width : Float64 = 4.0,
+      @normal_luma_weight : Float32 = 0.25_f32,
+      normal_filter : Luster::Transforms::Normal::HeightFilter | String = Luster::Transforms::Normal::HeightFilter::Sobel,
     )
       @filter = filter.is_a?(Transforms::Resize::Filter) ? filter : Transforms::Resize::Filter.parse(filter)
       @pot_mode = pot_mode.is_a?(Transforms::Resize::PotMode) ? pot_mode : Transforms::Resize::PotMode.parse(pot_mode)
@@ -103,6 +116,30 @@ module Strata
       @overlay_fit = overlay_fit.is_a?(Transforms::LookDev::OverlayFit) ? overlay_fit : Transforms::LookDev::OverlayFit.parse(overlay_fit)
       @png_level = png_level.is_a?(PngCompressionLevel) ? png_level : PngCompressionLevel.parse(png_level)
       @ktx2_mode = ktx2_mode.is_a?(String) ? Luster::Ktx2Mode.parse(ktx2_mode) : ktx2_mode
+      @normal_filter = case normal_filter
+                       when Luster::Transforms::Normal::HeightFilter then normal_filter
+                       else                                               parse_normal_filter(normal_filter)
+                       end
+    end
+
+    def normal_filter=(value : String) : Luster::Transforms::Normal::HeightFilter
+      @normal_filter = parse_normal_filter(value)
+    end
+
+    def bevel_normal_options : Transforms::BevelNormal::Options
+      Transforms::BevelNormal::Options.new(
+        strength: @normal_strength,
+        bevel_width: @normal_bevel_width,
+        luma_weight: @normal_luma_weight,
+        filter: @normal_filter,
+        alpha_threshold: @alpha_threshold
+      )
+    end
+
+    private def parse_normal_filter(raw : String) : Luster::Transforms::Normal::HeightFilter
+      Luster::Transforms::Normal::HeightFilter.parse(raw)
+    rescue ex : Luster::Error
+      raise ValidationError.new(ex.message || "Unsupported height filter '#{raw}'")
     end
 
     def filter=(value : String) : Transforms::Resize::Filter
@@ -174,6 +211,12 @@ module Strata
         @png_auto_palette,
         @ktx2_mode.try(&.label),
         @generate_mipmaps,
+        @emit_normal,
+        @normal_only,
+        @normal_strength,
+        @normal_bevel_width,
+        @normal_luma_weight,
+        @normal_filter.label,
       ].join("|")
     end
   end
@@ -187,6 +230,8 @@ module Strata
     getter warnings : Array(String)
     getter? alpha_stripped : Bool = false
     getter? cached : Bool = false
+    @[JSON::Field(emit_null: false)]
+    getter normal_output_path : String? = nil
 
     def initialize(
       @input_path : String,
@@ -195,6 +240,7 @@ module Strata
       @warnings : Array(String) = [] of String,
       @alpha_stripped : Bool = false,
       @cached : Bool = false,
+      @normal_output_path : String? = nil,
     )
     end
   end
@@ -209,7 +255,22 @@ module Strata
       options : CookOptions,
       overlay_image : Luster::Image? = nil,
     ) : Luster::Image
+      cooked, normal_img = cook_image_with_normal(image, options, overlay_image: overlay_image)
+      options.normal_only? ? (normal_img || cooked) : cooked
+    end
+
+    def self.cook_image_with_normal(
+      image : Luster::Image,
+      options : CookOptions,
+      overlay_image : Luster::Image? = nil,
+    ) : {Luster::Image, Luster::Image?}
       raise ValidationError.new("margin must be >= 0 (got #{options.margin})") if options.margin < 0
+      if options.emit_normal? && options.normal_only?
+        raise ValidationError.new("Cannot combine --emit-normal with --normal-only")
+      end
+      want_normal = options.emit_normal? || options.normal_only?
+      norm_opts = want_normal ? options.bevel_normal_options : nil
+      norm_opts.try(&.validate!)
 
       cur = options.trim? ? Transforms::Trim.trim(image, alpha_threshold: options.alpha_threshold)[0] : image.clone
 
@@ -274,7 +335,23 @@ module Strata
         alpha_changed = true
       end
 
+      normal_img = norm_opts ? Transforms::BevelNormal.generate(cur, norm_opts) : nil
+
       if options.shadow_active?
+        if (n_img = normal_img) && options.shadow_expand?
+          blur_pad = options.shadow_blur > 0.0 ? (options.shadow_blur * 3.0).ceil.to_i32 : 0
+          left_pad = Math.max(0, blur_pad - options.shadow_offset_x)
+          right_pad = Math.max(0, blur_pad + options.shadow_offset_x)
+          top_pad = Math.max(0, blur_pad - options.shadow_offset_y)
+          bottom_pad = Math.max(0, blur_pad + options.shadow_offset_y)
+          normal_img = pad_normal_canvas(
+            n_img,
+            n_img.width + left_pad + right_pad,
+            n_img.height + top_pad + bottom_pad,
+            left_pad,
+            top_pad
+          )
+        end
         cur = Transforms::LookDev.drop_shadow(
           cur,
           offset_x: options.shadow_offset_x,
@@ -287,6 +364,15 @@ module Strata
       end
 
       if options.margin > 0
+        if n_img = normal_img
+          normal_img = pad_normal_canvas(
+            n_img,
+            n_img.width + 2 * options.margin,
+            n_img.height + 2 * options.margin,
+            options.margin,
+            options.margin
+          )
+        end
         cur = Transforms::Resize.add_margin(cur, options.margin)
         alpha_changed = true
       end
@@ -296,6 +382,8 @@ module Strata
       end
 
       if options.pot?
+        pre_w = cur.width
+        pre_h = cur.height
         cur = Transforms::Resize.call(
           cur,
           max_size: options.max_size,
@@ -306,13 +394,80 @@ module Strata
           alpha_threshold: options.alpha_threshold,
           pot_mode: options.pot_mode
         )
+        if n_img = normal_img
+          normal_img = align_normal_pot(n_img, pre_w, pre_h, cur.width, cur.height, options)
+        end
       end
 
       if options.premultiply_alpha?
         cur = Transforms::Resize.premultiply_alpha(cur)
       end
 
-      cur
+      {cur, normal_img}
+    end
+
+    private def self.pad_normal_canvas(src : Luster::Image, dst_w : Int32, dst_h : Int32, ox : Int32, oy : Int32) : Luster::Image
+      return src if src.width == dst_w && src.height == dst_h && ox == 0 && oy == 0
+      dst = Transforms::BevelNormal.flat_neutral_image(dst_w, dst_h)
+      sw = src.width
+      sh = src.height
+      sp = src.pixels
+      dp = dst.pixels
+      y0 = Math.max(0, oy)
+      y1 = Math.min(dst_h, oy + sh)
+      x0 = Math.max(0, ox)
+      x1 = Math.min(dst_w, ox + sw)
+      if x0 < x1 && y0 < y1
+        row_elems = (x1 - x0) * 4
+        sx_off = x0 - ox
+        py = y0
+        while py < y1
+          sy = py - oy
+          sp[(sy * sw + sx_off) * 4, row_elems].copy_to(dp + (py * dst_w + x0) * 4)
+          py += 1
+        end
+      end
+      dst
+    end
+
+    private def self.align_normal_pot(
+      src : Luster::Image,
+      pre_w : Int32,
+      pre_h : Int32,
+      dst_w : Int32,
+      dst_h : Int32,
+      options : CookOptions,
+    ) : Luster::Image
+      return src if pre_w == dst_w && pre_h == dst_h
+      if options.pot_mode.stretch?
+        return Luster::Transforms::Resize.call(
+          src,
+          width: dst_w,
+          height: dst_h,
+          filter: options.filter.to_luster_filter,
+          normal_map: true
+        )
+      end
+      base_w = pre_w
+      base_h = pre_h
+      if max_px = options.max_size
+        cap = Transforms::Resize.prev_or_equal_pot(max_px)
+        base_w, base_h = Luster::Transforms::Resize.resolve_dimensions(pre_w, pre_h, nil, nil, cap)
+      end
+      resized = if base_w == src.width && base_h == src.height
+                  src
+                else
+                  Luster::Transforms::Resize.call(
+                    src,
+                    width: base_w,
+                    height: base_h,
+                    filter: options.filter.to_luster_filter,
+                    normal_map: true
+                  )
+                end
+      ox = options.pot_mode.pad_top_left? ? 0 : (dst_w - base_w) // 2
+      oy = options.pot_mode.pad_top_left? ? 0 : (dst_h - base_h) // 2
+      pad_normal_canvas(resized, dst_w, dst_h, ox, oy)
     end
 
     def self.cook_file(
@@ -327,6 +482,9 @@ module Strata
       overlay_hash : String? = nil,
     ) : CookResult
       Strata.validate_output_format!(options.format)
+      if options.emit_normal? && options.normal_only?
+        raise ValidationError.new("Cannot combine --emit-normal with --normal-only")
+      end
       raise ValidationError.new("Input sprite not found: #{input_path}") unless File.file?(input_path)
       if preloaded_overlay.nil? && (ov_path = options.overlay_path)
         raise ValidationError.new("Overlay image not found: #{ov_path}") unless File.file?(ov_path)
@@ -344,7 +502,8 @@ module Strata
             output_path: output_path,
             metrics: entry.metrics,
             alpha_stripped: entry.alpha_stripped?,
-            cached: true
+            cached: true,
+            normal_output_path: entry.normal_output_path
           )
         end
       end
@@ -363,34 +522,86 @@ module Strata
             else
               Luster.read(input_path, color_space: Luster::ColorSpace::SRGB)
             end
-      cooked = cook_image(img, options, overlay_image: preloaded_overlay)
-      is_opaque = Util.opaque_alpha?(cooked)
+      cooked, normal_img = cook_image_with_normal(img, options, overlay_image: preloaded_overlay)
+      normal_out_path : String? = nil
 
-      Util.write_image_atomic(
-        output_path,
-        cooked,
-        options.format,
-        options.quality,
-        quantize_colors: options.quantize_colors,
-        dither: options.dither?,
-        lossless: options.lossless?,
-        strip_opaque_alpha: options.strip_opaque_alpha?,
-        png_level: options.png_level,
-        png_auto_palette: options.png_auto_palette?,
-        ktx2_mode: options.ktx2_mode,
-        generate_mipmaps: options.generate_mipmaps?
-      )
-      info = Luster.inspect_file(output_path)
-      metrics = Transforms::Trim.analyze(
-        cooked,
-        file_size: info.file_size,
-        has_alpha_channel: info.has_alpha?,
-        alpha_threshold: options.alpha_threshold
-      )
-      stripped = options.strip_opaque_alpha? && is_opaque && !info.has_alpha?
+      if options.normal_only?
+        n_img = normal_img || raise Error.new("Internal error: normal image was not generated")
+        Util.write_image_atomic(
+          output_path,
+          n_img,
+          options.format,
+          options.quality,
+          quantize_colors: nil,
+          dither: false,
+          lossless: options.lossless?,
+          strip_opaque_alpha: false,
+          png_level: options.png_level,
+          png_auto_palette: false,
+          ktx2_mode: options.ktx2_mode,
+          generate_mipmaps: options.generate_mipmaps?,
+          is_normal: true
+        )
+        info = Luster.inspect_file(output_path)
+        metrics = Transforms::Trim.analyze(
+          n_img,
+          file_size: info.file_size,
+          has_alpha_channel: info.has_alpha?,
+          alpha_threshold: options.alpha_threshold
+        )
+        stripped = false
+      else
+        is_opaque = Util.opaque_alpha?(cooked)
+        Util.write_image_atomic(
+          output_path,
+          cooked,
+          options.format,
+          options.quality,
+          quantize_colors: options.quantize_colors,
+          dither: options.dither?,
+          lossless: options.lossless?,
+          strip_opaque_alpha: options.strip_opaque_alpha?,
+          png_level: options.png_level,
+          png_auto_palette: options.png_auto_palette?,
+          ktx2_mode: options.ktx2_mode,
+          generate_mipmaps: options.generate_mipmaps?
+        )
+        if options.emit_normal? && (n_img = normal_img)
+          ext = File.extname(output_path)
+          out_ext = ext.empty? ? options.format.extension : ext
+          stem = File.basename(output_path, ext)
+          n_path = File.join(File.dirname(output_path), "#{stem}_n#{out_ext}")
+          Util.write_image_atomic(
+            n_path,
+            n_img,
+            options.format,
+            options.quality,
+            quantize_colors: nil,
+            dither: false,
+            lossless: options.lossless?,
+            strip_opaque_alpha: false,
+            png_level: options.png_level,
+            png_auto_palette: false,
+            ktx2_mode: options.ktx2_mode,
+            generate_mipmaps: options.generate_mipmaps?,
+            is_normal: true
+          )
+          normal_out_path = n_path
+        end
+        info = Luster.inspect_file(output_path)
+        metrics = Transforms::Trim.analyze(
+          cooked,
+          file_size: info.file_size,
+          has_alpha_channel: info.has_alpha?,
+          alpha_threshold: options.alpha_threshold
+        )
+        stripped = options.strip_opaque_alpha? && is_opaque && !info.has_alpha?
+      end
 
       if cache_dir && sig
         out_hash = BuildCache.file_sha256(output_path)
+        n_abs = normal_out_path.try { |norm_path| File.expand_path(norm_path) }
+        n_hash = n_abs.try { |norm_path| BuildCache.file_sha256(norm_path) }
         post_sig = if File.expand_path(input_path) == File.expand_path(output_path)
                      compute_cook_signature(out_hash, ov_hash, options, frame, only_layers, exclude_layers, include_hidden)
                    end
@@ -403,7 +614,9 @@ module Strata
             output_hash: out_hash,
             metrics: metrics,
             post_signature: post_sig,
-            alpha_stripped: stripped
+            alpha_stripped: stripped,
+            normal_output_path: n_abs,
+            normal_output_hash: n_hash
           )
         )
       end
@@ -413,7 +626,8 @@ module Strata
         output_path: output_path,
         metrics: metrics,
         alpha_stripped: stripped,
-        cached: false
+        cached: false,
+        normal_output_path: normal_out_path
       )
     rescue ex : Luster::Error
       raise Error.new(ex.message || "Failed to cook sprite '#{input_path}'")
@@ -429,6 +643,12 @@ module Strata
       preserve_format : Bool = false,
     ) : Array(CookResult)
       Strata.validate_output_format!(options.format) unless in_place && preserve_format
+      if in_place && options.emit_normal?
+        raise ValidationError.new("Cannot combine --in-place with --emit-normal (output sibling _n files would collide on re-run)")
+      end
+      if options.emit_normal? && options.normal_only?
+        raise ValidationError.new("Cannot combine --emit-normal with --normal-only")
+      end
       raise ValidationError.new("Source directory does not exist: #{source_dir}") unless Dir.exists?(source_dir)
 
       overlay_img : Luster::Image? = nil
